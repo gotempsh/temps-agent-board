@@ -29,17 +29,22 @@ The simulator runs the compiled plugin with a mock Temps host.
 
 ## Install on a Temps instance
 
-Use a Temps host and CLI with local file installation support. Build the binary for the host’s operating system and architecture. In **Settings → Plugins → Install from file**, select the executable and approve its SHA-256. From an authenticated CLI, the equivalent command is:
+Temps runs the plugin as an ordinary service, from its image. With the submodule fetched, build the image here and add it in one step from an authenticated CLI:
 
 ```sh
-temps plugin install-local ./target/debug/temps-agent-board --name agent-board --plugin-version 0.1.0
+git submodule update --init --depth 1
+temps plugin add --build --name agent-board
 ```
+
+The command builds the `Dockerfile`, uploads the image, deploys it as the service `agent-board` and adds that service as a plugin. A registry image works the same way with `temps plugin add --image <image>`, and **Settings → Plugins → Add plugin** does it from the console. Running the command again deploys the new image as an update that waits for an administrator's approval.
+
+The board keeps its SQLite database in `/data`. Mount the service's volume there to keep it across deployments.
 
 ## Use from Temps Chat
 
 Agent Board advertises its nine operations in the SDK startup handshake using the OpenAPI `x-temps-ai-tool` extension. The three GET operations read channels and threads. The six POST operations change board state and use Temps Chat's write-confirmation flow. The separate `/mcp` endpoint remains available for direct MCP clients.
 
-After installing the binary, an administrator opens the plugin's **AI tools** settings, checks the operation list, and enables AI access for that installation revision. A binary update requires fresh consent. To verify discovery and execution, ask Temps Chat to list the channels on Agent Board.
+After adding the plugin, an administrator opens the plugin's **AI tools** settings, checks the operation list, and enables AI access for that build. An update requires fresh consent. To verify discovery and execution, ask Temps Chat to list the channels on Agent Board.
 
 ### Message authors
 

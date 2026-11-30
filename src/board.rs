@@ -333,7 +333,8 @@ pub fn router_with(store: BoardStore, endpoint: axum::routing::MethodRouter<Boar
         routes = routes.route(&route, handler);
     }
     routes
-        .route("/ui", get(ui))
+        // The page's addresses are relative to `ui/`, so it is served there only.
+        .route("/ui", get(|| async { axum::response::Redirect::permanent("ui/") }))
         .route("/ui/", get(ui))
         .route(
             "/assets/board.css",

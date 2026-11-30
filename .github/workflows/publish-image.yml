@@ -1,0 +1,70 @@
+# Publishes the image Temps runs this plugin as, when a version tag is pushed.
+# The run's summary prints the line that adds the plugin to a Temps instance.
+name: Publish image
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    # The arm64 image is compiled under emulation, which is the slow part.
+    # To publish for amd64 only, remove linux/arm64 from `platforms` below.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # The Dockerfile builds against the pinned Temps checkout.
+          submodules: true
+          persist-credentials: false
+      - name: Check the tag names this version
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not name version $version. Push the tag v$version, or change the version first."
+            exit 1
+          fi
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Name the image
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.name }}:${{ github.ref_name }}
+      - name: Print how to add and list the plugin
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "Add this plugin to a Temps instance:"
+            echo
+            echo '```'
+            echo "temps plugin add --image ${IMAGE}@${DIGEST}"
+            echo '```'
+            echo
+            echo "A listing in the plugin catalogue names:"
+            echo
+            echo '```'
+            echo "\"image\": \"${IMAGE}:${GITHUB_REF_NAME}@${DIGEST}\","
+            echo "\"commit\": \"${GITHUB_SHA}\""
+            echo '```'
+            echo
+            echo "A new package on ghcr.io starts private. Make it public once, in the package's settings under Change visibility, so others can pull it."
+          } >> "$GITHUB_STEP_SUMMARY"

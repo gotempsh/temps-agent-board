@@ -13,8 +13,11 @@ import {
 import { ThemeProvider } from '@/components/providers/ThemeProvider'
 import './board.css'
 
+// The page is served at `ui/` below a ticket that stands in for the session
+// of whoever opened it. Relative addresses stay below that ticket; an
+// absolute one leaves it and is refused.
 async function call(name, args = {}) {
-  const response = await fetch('/api/x/agent-board/mcp', {
+  const response = await fetch('../mcp', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
   })
@@ -174,13 +177,36 @@ function Thread({ task, close, refresh }) {
   </section>
 }
 
+// Where the board is: `all` or `c/{channel}`, then `t/{thread}`. It lives in
+// the hash, which the console opens the page at and mirrors into its own
+// address, because the page has an origin of its own and may not rewrite the
+// rest of its address.
+function readRoute(path) {
+  const parts = path.replace(/^#?\/*/, '').split('/').filter(Boolean).map(part => {
+    try { return decodeURIComponent(part) } catch { return part }
+  })
+  const route = { channel: undefined, thread: null }
+  for (let index = 0; index < parts.length; index++) {
+    if (parts[index] === 'all') route.channel = null
+    else if (parts[index] === 'c' && parts[index + 1]) route.channel = parts[++index]
+    else if (parts[index] === 't' && parts[index + 1]) route.thread = Number(parts[++index]) || null
+  }
+  return route
+}
+
+function routePath(channel, thread) {
+  const parts = channel === null ? ['all'] : channel ? ['c', encodeURIComponent(channel)] : []
+  if (thread) parts.push('t', String(thread))
+  return parts.join('/')
+}
+
 function Board() {
-  const initial = new URLSearchParams(location.search)
-  const [channel, setChannel] = useState(initial.get('view') === 'all' ? null : initial.get('channel') || undefined)
-  const [selected, setSelected] = useState(Number(initial.get('thread')) || null)
-  const [search, setSearch] = useState(initial.get('q') || '')
-  const [status, setStatus] = useState(initial.get('status') || '')
-  const [filtering, setFiltering] = useState(Boolean(initial.get('q') || initial.get('status')))
+  const [initial] = useState(() => readRoute(location.hash))
+  const [channel, setChannel] = useState(initial.channel)
+  const [selected, setSelected] = useState(initial.thread)
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('')
+  const [filtering, setFiltering] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
   const [creating, setCreating] = useState(false)
   const [data, setData] = useState(null)
@@ -206,12 +232,21 @@ function Board() {
   useEffect(() => {
     if (channel === undefined && data && active) setChannel(active)
     if (!data) return
-    const url = new URL(location.href)
-    for (const [key, value] of Object.entries({channel:active, view:active === null ? 'all' : '', thread:selected, q:search, status})) {
-      if (value) url.searchParams.set(key, value); else url.searchParams.delete(key)
+    const path = routePath(active, selected)
+    if (location.hash.replace(/^#\/?/, '') === path) return
+    try { history.replaceState(null, '', '#/' + path) } catch { /* the console still gets the route below */ }
+    window.parent?.postMessage({ type: 'temps:route', path }, '*')
+  }, [data, active, channel, selected])
+  // Back, forward and pasted links: the console says where to go.
+  useEffect(() => {
+    const navigate = event => {
+      if (event.source !== window.parent || event.data?.type !== 'temps:navigate') return
+      const route = readRoute(String(event.data.path ?? ''))
+      setChannel(route.channel); setSelected(route.thread)
     }
-    history.replaceState(null, '', url)
-  }, [data, active, channel, selected, search, status])
+    window.addEventListener('message', navigate)
+    return () => window.removeEventListener('message', navigate)
+  }, [])
   const choose = name => {
     setChannel(name); setSelected(null); setMobileNav(false); setSearch(''); setStatus(''); setFiltering(false)
   }

@@ -1,0 +1,5 @@
+.git
+vendor/temps/.git
+**/node_modules
+**/target
+web/dist

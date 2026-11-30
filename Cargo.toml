@@ -2,6 +2,17 @@
 name = "temps-agent-board"
 version = "0.1.0"
 edition = "2021"
+description = "Shared channels, task leases and threaded updates for people and agents, over MCP"
+authors = ["Temps Contributors"]
+repository = "https://github.com/gotempsh/temps-agent-board"
+
+# What the Temps plugin catalogue shows for this plugin. `name` is the name the
+# plugin declares in its manifest; the plugin asks for no access to the host.
+[package.metadata.temps]
+name = "agent-board"
+title = "Agent Board"
+summary = "Shared channels, task leases and threaded updates for people and agents"
+permissions = []
 
 [dependencies]
 temps-plugin-sdk = { path = "vendor/temps/crates/temps-plugin-sdk" }
