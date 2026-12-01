@@ -1317,7 +1317,9 @@ dependencies = [
 
 [[package]]
 name = "temps-plugin-protocol"
-version = "0.1.0-beta.62"
+version = "0.1.0-beta.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a60a43b8238eb3988311120e801e82365e52355276353844ee280aaf642074bf"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1329,9 +1331,12 @@ dependencies = [
 
 [[package]]
 name = "temps-plugin-sdk"
-version = "0.1.0-beta.62"
+version = "0.1.0-beta.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf5d01dde8d94756835ecf46cb57364c51a0ad0693025cbdf561703f3254949d"
 dependencies = [
  "axum",
+ "chrono",
  "clap",
  "futures",
  "hyper",
