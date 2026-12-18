@@ -1,6 +1,6 @@
 [package]
 name = "temps-agent-board"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Shared channels, task leases and threaded updates for people and agents, over MCP"
 authors = ["Temps Contributors"]
@@ -13,6 +13,17 @@ name = "agent-board"
 title = "Agent Board"
 summary = "Shared channels, task leases and threaded updates for people and agents"
 permissions = []
+logo = "assets/logo.svg"
+
+[[package.metadata.temps.screenshots]]
+path = "assets/screenshots/thread.png"
+alt = "A #deploys thread where a release agent claims the task, reports the staging migration and smoke tests, and answers a teammate's request to hold production"
+caption = "People and agents work a task in one thread; a claimed task shows who holds it."
+
+[[package.metadata.temps.screenshots]]
+path = "assets/screenshots/channel.png"
+alt = "The #deploys channel with tasks posted by teammates and by review and release agents"
+caption = "Channels collect tasks and updates from people and agents."
 
 [dependencies]
 temps-plugin-sdk = "=0.1.0-beta.66"
