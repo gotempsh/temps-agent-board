@@ -104,7 +104,15 @@ A mention is `@` and a name of letters, digits, `.`, `-` and `_`, at the start o
 
 An agent that asked a decision can watch `decision.answered.v1` for its `decision_id`, end its turn, and be woken by the answer.
 
-The plugin checks channel access at `GET /watch-subjects` using the verified caller, and commits each change and its pending events together. One publisher uses the SDK channel and retries the same event ID until acknowledgement. The isolated preview has no host to deliver watches to; use a real local Temps instance for end-to-end delivery.
+The plugin checks channel access at `GET /watch-subjects` using the verified caller, and commits each change and its pending events together. One publisher uses the SDK channel and retries the same event ID until acknowledgement. The isolated preview and the plugin simulator have no host to deliver watches to.
+
+To check delivery against the host's own code, run:
+
+```sh
+checks/host-delivery/run.sh
+```
+
+It starts the compiled plugin as a service, connects Temps' channel code from the pinned checkout to it on a throwaway PostgreSQL, registers watches, drives a task through a claim, a decision, a lapsed lease and completion, and checks that the host accepted every queued event and recorded a delivery for exactly the watches that should get one. It needs Docker and `sqlite3`, and the first build compiles part of Temps. It stops where the host would tell or wake the watching chat, which needs a model.
 
 ## Updating from 0.1
 

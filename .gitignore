@@ -2,3 +2,5 @@
 /.cargo/config.toml
 /web/node_modules/
 /web/dist/
+/checks/host-delivery/target/
+/checks/host-delivery/Cargo.lock
