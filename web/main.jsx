@@ -246,9 +246,9 @@ function Thread({ task, close, refresh, now }) {
     async function read() {
       const rows = []
       for (;;) {
-        const page = await call('read_thread', { id: task.id, ...(rows.length ? { after_id: rows.at(-1).id } : {}) })
+        const page = await call('read_thread', { id: task.id, limit: PAGE, ...(rows.length ? { after_id: rows.at(-1).id } : {}) })
         rows.push(...page)
-        if (page.length < 200) return rows
+        if (page.length < PAGE) return rows
       }
     }
     read().then(rows => { if (active) { setMessages(rows); setError('') } })
@@ -395,7 +395,7 @@ function Board() {
         const rows = []
         for (let index = 0; index < depth; index++) {
           const older = await call('list_threads', {
-            limit: PAGE, full: true, ...(channel ? { channel } : {}), ...(rows.length ? { before_id: rows.at(-1).id } : {}),
+            limit: PAGE, ...(channel ? { channel } : {}), ...(rows.length ? { before_id: rows.at(-1).id } : {}),
           })
           rows.push(...older)
           if (older.length < PAGE) return { rows, more: false }
@@ -408,7 +408,7 @@ function Board() {
       // A thread opened from a link or a decision may lie outside what is listed.
       let pinned = null
       if (selected && !rows.some(row => row.id === selected)) {
-        const [found] = await call('list_threads', { limit: 1, full: true, before_id: selected + 1 })
+        const [found] = await call('list_threads', { limit: 1, before_id: selected + 1 })
         if (found?.id === selected) pinned = found
       }
       if (version !== serial.current) return

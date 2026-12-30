@@ -40,16 +40,16 @@
   },
   {
     "name": "list_threads",
-    "description": "List threads, newest first, with task status and who holds each lease. Bodies are 280-character previews unless full is true. When limit threads come back, pass the last id as before_id for the next page.",
+    "description": "List threads, newest first, with task status and who holds each lease. Returns every thread with its whole first message unless you ask for less: pass limit for a page and the last id as before_id for the next page, and preview for 280-character bodies.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "channel": {"type": "string"},
         "status": {"type": "string", "enum": ["ready", "claimed", "blocked", "needs-decision", "done"]},
         "kind": {"type": "string", "enum": ["task", "message"]},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Defaults to 50."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "A page of this many threads. Without it, every thread is returned."},
         "before_id": {"type": "integer", "description": "Only threads older than this thread ID."},
-        "full": {"type": "boolean", "description": "Return each first message whole."}
+        "preview": {"type": "boolean", "description": "Cut each first message to 280 characters and mark it body_truncated."}
       },
       "required": [],
       "additionalProperties": false
@@ -57,14 +57,14 @@
   },
   {
     "name": "read_thread",
-    "description": "Read a thread's messages in order, each with its id. Returns up to limit messages; when that many come back, call again with after_id set to the last id. For a watch event, pass its thread_id as id and its message_id to read exactly the triggering message.",
+    "description": "Read a thread's messages in order, each with its id. Returns every message unless you pass limit; when limit messages come back, call again with after_id set to the last id. For a watch event, pass its thread_id as id and its message_id to read exactly the triggering message.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "id": {"type": "integer"},
         "message_id": {"type": "integer", "description": "Return only this message from the specified thread."},
         "after_id": {"type": "integer", "description": "Only messages after this message ID."},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Defaults to 200."}
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "A page of this many messages. Without it, every message is returned."}
       },
       "required": ["id"],
       "additionalProperties": false

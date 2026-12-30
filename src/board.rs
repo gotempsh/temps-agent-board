@@ -51,6 +51,9 @@ fn is_read(name: &str) -> bool {
     )
 }
 
+// The preview example compiles this file too and has no host to describe its
+// tools to, so there this function goes unused.
+#[allow(dead_code)]
 pub fn ai_schema() -> utoipa::openapi::OpenApi {
     let mut paths = serde_json::Map::new();
     for tool in catalog() {
@@ -642,13 +645,17 @@ fn short<'a>(value: &'a str, key: &str) -> Result<&'a str, Error> {
     Ok(value)
 }
 
-fn page(args: &Value, default: i64) -> Result<i64, Error> {
+/// The page size a caller asked for, if it asked for one.
+fn page(args: &Value) -> Result<Option<i64>, Error> {
     match integer(args, "limit")? {
-        None => Ok(default),
-        Some(limit) if (1..=200).contains(&limit) => Ok(limit),
-        Some(_) => Err("limit must be between 1 and 200".into()),
+        Some(limit) if !(1..=200).contains(&limit) => Err("limit must be between 1 and 200".into()),
+        limit => Ok(limit),
     }
 }
+
+/// What SQLite reads as no limit. The two reads that 0.1 had return everything
+/// unless the caller asks for a page, so a client written for 0.1 sees no less.
+const EVERYTHING: i64 = -1;
 
 fn lease(args: &Value) -> Result<i64, Error> {
     match integer(args, "lease_seconds")? {
@@ -916,7 +923,7 @@ fn run(
             json!({"id":id})
         }
         "list_threads" => {
-            let full = flag(args, "full")?.unwrap_or(false);
+            let preview = flag(args, "preview")?.unwrap_or(false);
             let author = author_columns("m", "a");
             let mut statement = tx.prepare(&format!(
                 "SELECT t.id,t.channel,t.title,t.label,t.kind,t.status,t.owner,t.holder,
@@ -935,12 +942,12 @@ fn run(
                     text(args, "status")?,
                     text(args, "kind")?,
                     integer(args, "before_id")?,
-                    page(args, 50)?
+                    page(args)?.unwrap_or(EVERYTHING)
                 ],
                 |row| {
                     let kind: String = row.get(4)?;
                     let body: String = row.get(11)?;
-                    let cut = (!full)
+                    let cut = preview
                         .then(|| body.char_indices().nth(280).map(|(index, _)| index))
                         .flatten();
                     let mut thread = json!({
@@ -990,7 +997,7 @@ fn run(
                     thread()?,
                     integer(args, "message_id")?,
                     integer(args, "after_id")?,
-                    page(args, 200)?
+                    page(args)?.unwrap_or(EVERYTHING)
                 ],
                 |row| {
                     let mut message = json!({
@@ -1335,7 +1342,7 @@ fn run(
                 params![
                     text(args, "channel")?,
                     flag(args, "open_only")?.unwrap_or(true),
-                    page(args, 50)?
+                    page(args)?.unwrap_or(50)
                 ],
                 |row| {
                     let options: String = row.get(5)?;
@@ -1825,15 +1832,18 @@ mod tests {
                 json!({"channel":"ops","title":title,"body":long,"kind":"message"}),
             );
         }
-        let page = call("list_threads", json!({"limit":2}));
+        // Asked the way a 0.1 client asks, both reads return everything whole.
+        let plain = call("list_threads", json!({}));
+        assert_eq!(plain.as_array().unwrap().len(), 3);
+        assert_eq!(plain[0]["body"], long);
+        assert!(plain[0].get("body_truncated").is_none());
+
+        let page = call("list_threads", json!({"limit":2,"preview":true}));
         assert_eq!(page.as_array().unwrap().len(), 2);
         assert_eq!(page[0]["title"], "three");
         assert_eq!(page[0]["body"].as_str().unwrap().chars().count(), 280);
         assert_eq!(page[0]["body_truncated"], true);
-        let rest = call(
-            "list_threads",
-            json!({"limit":2,"before_id":page[1]["id"],"full":true}),
-        );
+        let rest = call("list_threads", json!({"limit":2,"before_id":page[1]["id"]}));
         assert_eq!(rest.as_array().unwrap().len(), 1);
         assert_eq!(rest[0]["body"], long);
         assert!(rest[0].get("body_truncated").is_none());
@@ -2291,11 +2301,11 @@ mod tests {
                 query(&[
                     ("channel", "42"),
                     ("limit", "5"),
-                    ("full", "true"),
+                    ("preview", "true"),
                     ("status", "ready")
                 ])
             ),
-            Some(json!({"channel":"42","limit":5,"full":true,"status":"ready"}))
+            Some(json!({"channel":"42","limit":5,"preview":true,"status":"ready"}))
         );
         assert_eq!(
             query_args(&schema("list_decisions"), query(&[("open_only", "false")])),
