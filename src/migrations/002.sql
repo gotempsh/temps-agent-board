@@ -8,6 +8,10 @@ ALTER TABLE threads ADD COLUMN kind TEXT NOT NULL DEFAULT 'task';
 -- person. `holder` is the same author as it is shown.
 ALTER TABLE threads ADD COLUMN owner_agent TEXT;
 ALTER TABLE threads ADD COLUMN holder TEXT;
+-- Whether the end of the current lease has been noted in the thread and told
+-- to watchers. A lease that ran out before this version is left unannounced.
+ALTER TABLE threads ADD COLUMN lapse_told INTEGER NOT NULL DEFAULT 0;
+UPDATE threads SET lapse_told=1 WHERE expires IS NOT NULL AND expires<=unixepoch();
 
 -- `message`, `system` (a state change such as a claim), `decision` (a
 -- question put to people) or `answer` (its settlement).

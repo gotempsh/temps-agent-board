@@ -493,6 +493,36 @@ mod tests {
                 format!("task.changed.v1 {d} blocked"),
             ]
         );
+        // A lease that runs out is told too, and to the chat that held it.
+        let builder = AgentSender {
+            chat_id: "chat-7".into(),
+            name: Some("Builder".into()),
+        };
+        store
+            .call(&caller, "claim_task", &json!({"id":build}), Some(&builder))
+            .unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE threads SET expires=unixepoch()-1 WHERE id=?", [b])
+            .unwrap();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 1);
+        let after = drain(&path);
+        let last = after.last().unwrap();
+        assert_eq!(
+            after[after.len() - 2].origin_chat_id.as_deref(),
+            Some("chat-7")
+        );
+        assert_eq!(
+            (last.source.as_str(), &last.attributes["status"]),
+            (TASK_CHANGED, &json!("ready"))
+        );
+        assert_eq!(last.origin_chat_id, None);
+        let declaration = declared
+            .iter()
+            .find(|d| d.event_type == TASK_CHANGED)
+            .unwrap();
+        assert!(declaration.subject(&last.attributes, false).is_some());
+
         // A watch narrows a channel to one decision, one status or one name.
         let filter = |kind: &str, filter: Value| {
             declared

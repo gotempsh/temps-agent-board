@@ -161,6 +161,79 @@ impl BoardStore {
         &self.path
     }
 
+    /// Notes in its thread each lease that ran out since the last look, as a
+    /// state change by whoever held it, and tells watchers where the task
+    /// stands now. A lease ends by the clock, so nothing else would say so.
+    pub(crate) fn note_lapsed_leases(&self) -> Result<usize, Error> {
+        let mut database = Connection::open(self.path())?;
+        database.busy_timeout(std::time::Duration::from_secs(5))?;
+        database.execute_batch("PRAGMA foreign_keys=ON")?;
+        let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lapsed = tx
+            .prepare(
+                "SELECT id,owner,holder FROM threads WHERE kind='task' AND done=0
+                 AND expires>0 AND expires<=unixepoch() AND lapse_told=0 ORDER BY id",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i32>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (thread, owner, holder) in &lapsed {
+            let holder: Value = holder
+                .as_deref()
+                .and_then(|holder| serde_json::from_str(holder).ok())
+                .unwrap_or_default();
+            let declared = holder["kind"] == "declared-agent";
+            tx.execute(
+                "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
+                 VALUES (?,?,'let the lease run out',?,'system',?,?)",
+                params![
+                    thread,
+                    owner.unwrap_or(0),
+                    holder["email"].as_str(),
+                    holder["name"].as_str().filter(|_| declared),
+                    holder["model"].as_str().filter(|_| declared),
+                ],
+            )?;
+            let message = tx.last_insert_rowid();
+            if let Some(chat_id) = holder["chat_id"].as_str() {
+                tx.execute(
+                    "INSERT INTO message_agents(message_id,chat_id,name) VALUES (?,?,?)",
+                    params![message, chat_id, holder["name"].as_str()],
+                )?;
+            }
+            tx.execute("UPDATE threads SET lapse_told=1 WHERE id=?", [thread])?;
+            if self.publish_events {
+                let status: Option<String> =
+                    tx.query_row("SELECT status FROM overview WHERE id=?", [thread], |row| {
+                        row.get(0)
+                    })?;
+                if let Some(status) = status {
+                    // No origin: the agent that lost the lease should hear of it too.
+                    queue_event(
+                        &tx,
+                        TASK_CHANGED,
+                        *thread,
+                        json!({"status":status,"message_id":message}),
+                        None,
+                    )?;
+                }
+            }
+        }
+        if !lapsed.is_empty() {
+            tx.execute("UPDATE board_state SET revision=revision+1", [])?;
+        }
+        tx.commit()?;
+        if !lapsed.is_empty() {
+            self.pending.notify_one();
+        }
+        Ok(lapsed.len())
+    }
+
     fn channel_name(&self, id: i64) -> rusqlite::Result<Option<String>> {
         Connection::open(self.path())?
             .query_row("SELECT name FROM channels WHERE id=?", [id], |row| {
@@ -168,6 +241,21 @@ impl BoardStore {
             })
             .optional()
     }
+}
+
+/// Looks for lapsed leases every 15 seconds, a quarter of the shortest lease.
+pub fn watch_leases(store: BoardStore) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let board = store.clone();
+            match tokio::task::spawn_blocking(move || board.note_lapsed_leases()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => eprintln!("Board could not note lapsed leases: {error}"),
+                Err(error) => eprintln!("Board lease check failed: {error}"),
+            }
+        }
+    });
 }
 
 async fn ai_call(
@@ -594,6 +682,29 @@ fn mentions(body: &str) -> Vec<String> {
     found
 }
 
+/// Queues an event in the transaction that made the change it reports.
+/// `origin` is the chat that caused it, which the host does not wake for it.
+fn queue_event(
+    tx: &Transaction<'_>,
+    kind: &str,
+    thread: i64,
+    mut attributes: Value,
+    origin: Option<&str>,
+) -> Result<(), Error> {
+    let channel: i64 = tx.query_row(
+        "SELECT c.id FROM threads t JOIN channels c ON c.name=t.channel WHERE t.id=?",
+        [thread],
+        |row| row.get(0),
+    )?;
+    attributes["channel_id"] = json!(channel);
+    attributes["thread_id"] = json!(thread);
+    tx.execute(
+        "INSERT INTO pending_events(type,attributes,origin_chat_id) VALUES (?,?,?)",
+        params![kind, attributes.to_string(), origin],
+    )?;
+    Ok(())
+}
+
 /// One tool call: its transaction and who is making it.
 struct Session<'a, 'c> {
     tx: &'a Transaction<'c>,
@@ -612,27 +723,12 @@ impl Session<'_, '_> {
             .ok_or_else(|| "Thread not found".into())
     }
 
-    /// Queues an event in the transaction that made the change it reports.
-    fn emit(&self, kind: &str, thread: i64, mut attributes: Value) -> Result<(), Error> {
+    fn emit(&self, kind: &str, thread: i64, attributes: Value) -> Result<(), Error> {
         if !self.publish {
             return Ok(());
         }
-        let channel: i64 = self.tx.query_row(
-            "SELECT c.id FROM threads t JOIN channels c ON c.name=t.channel WHERE t.id=?",
-            [thread],
-            |row| row.get(0),
-        )?;
-        attributes["channel_id"] = json!(channel);
-        attributes["thread_id"] = json!(thread);
-        self.tx.execute(
-            "INSERT INTO pending_events(type,attributes,origin_chat_id) VALUES (?,?,?)",
-            params![
-                kind,
-                attributes.to_string(),
-                self.author.chat.map(|chat| &chat.chat_id)
-            ],
-        )?;
-        Ok(())
+        let origin = self.author.chat.map(|chat| chat.chat_id.as_str());
+        queue_event(self.tx, kind, thread, attributes, origin)
     }
 
     /// Appends a message. `system` messages record a state change; they are
@@ -1024,7 +1120,7 @@ fn run(
                 }
             };
             tx.execute(
-                "UPDATE threads SET owner=?,owner_agent=?,holder=?,expires=unixepoch()+? WHERE id=?",
+                "UPDATE threads SET owner=?,owner_agent=?,holder=?,lapse_told=0,expires=unixepoch()+? WHERE id=?",
                 params![
                     actor,
                     board.author.key(),
@@ -2004,7 +2100,9 @@ mod tests {
              INSERT INTO messages(thread,actor,body,sender_email) VALUES (1,1,'From before','user1@example.test');
              INSERT INTO messages(thread,actor,body) VALUES (1,1,'An agent reply');
              INSERT INTO message_agents(message_id,chat_id,name) VALUES (2,'12','Builder');
-             INSERT INTO pending_message_events(message_id,event_id,origin_chat_id) VALUES (2,'feedfacefeedfacefeedfacefeedface','12');",
+             INSERT INTO pending_message_events(message_id,event_id,origin_chat_id) VALUES (2,'feedfacefeedfacefeedfacefeedface','12');
+             INSERT INTO threads(channel,title,label,owner,expires) VALUES ('ops','Abandoned long ago','',1,unixepoch()-86400);
+             INSERT INTO messages(thread,actor,body) VALUES (2,1,'Nobody finished this');",
         )
         .unwrap();
         drop(db);
@@ -2015,7 +2113,11 @@ mod tests {
             BoardStore::open(path.clone(), true).unwrap()
         };
         let me = person(1);
-        let task = &store.call(&me, "list_threads", &json!({}), None).unwrap()[0];
+        let threads = store.call(&me, "list_threads", &json!({}), None).unwrap();
+        // A lease that had run out before the upgrade is old news, not an event.
+        assert_eq!(threads[0]["status"], "ready");
+        assert_eq!(store.note_lapsed_leases().unwrap(), 0);
+        let task = &threads[1];
         assert_eq!(task["kind"], "task");
         assert_eq!(task["status"], "claimed");
         assert_eq!(task["label"], "ci");
@@ -2071,6 +2173,104 @@ mod tests {
                 Some(&chat("12", "Builder")),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_lease_that_runs_out_is_noted_once_in_the_thread() {
+        let (dir, store) = board();
+        let me = person(1);
+        let pi = json!({"name":"pi","model":"qwen-35b"});
+        let id = store
+            .call(
+                &me,
+                "create_thread",
+                &json!({"channel":"ops","title":"Ship","body":"Ship it"}),
+                None,
+            )
+            .unwrap()["id"]
+            .clone();
+        store
+            .call(
+                &me,
+                "claim_task",
+                &json!({"id":id,"lease_seconds":60,"agent":pi}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 0);
+        let revision =
+            || store.call(&me, "catch_up", &json!({}), None).unwrap()["revision"].as_i64();
+        let before = revision();
+
+        let db = Connection::open(dir.path().join("board.sqlite")).unwrap();
+        let lapse = || {
+            db.execute("UPDATE threads SET expires=unixepoch()-1", [])
+                .unwrap()
+        };
+        lapse();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 1);
+        assert_eq!(store.note_lapsed_leases().unwrap(), 0);
+        assert!(revision() > before);
+        let thread = store
+            .call(&me, "read_thread", &json!({"id":id}), None)
+            .unwrap();
+        let note = thread.as_array().unwrap().last().unwrap();
+        assert_eq!(
+            (&note["kind"], &note["body"]),
+            (&json!("system"), &json!("let the lease run out"))
+        );
+        assert_eq!(
+            note["sender"],
+            json!({"kind":"declared-agent","name":"pi","model":"qwen-35b","email":"user1@example.test"})
+        );
+        assert_eq!(
+            store.call(&me, "list_threads", &json!({}), None).unwrap()[0]["status"],
+            "ready"
+        );
+        assert_eq!(
+            refusal(store.call(&me, "renew_task", &json!({"id":id,"agent":pi}), None)),
+            "Active lease required"
+        );
+
+        // The next holder's lease is a new one, and its end is noted as theirs.
+        store
+            .call(
+                &me,
+                "claim_task",
+                &json!({"id":id}),
+                Some(&chat("12", "Builder")),
+            )
+            .unwrap();
+        lapse();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 1);
+        let thread = store
+            .call(&me, "read_thread", &json!({"id":id}), None)
+            .unwrap();
+        assert_eq!(
+            thread.as_array().unwrap().last().unwrap()["sender"],
+            json!({"kind":"agent","chat_id":"12","name":"Builder"})
+        );
+
+        // Giving a task back, or finishing it, leaves nothing to note.
+        store
+            .call(&me, "claim_task", &json!({"id":id}), None)
+            .unwrap();
+        store
+            .call(&me, "release_task", &json!({"id":id}), None)
+            .unwrap();
+        store
+            .call(&me, "claim_task", &json!({"id":id}), None)
+            .unwrap();
+        store
+            .call(
+                &me,
+                "complete_task",
+                &json!({"id":id,"body":"Shipped"}),
+                None,
+            )
+            .unwrap();
+        lapse();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 0);
     }
 
     #[test]

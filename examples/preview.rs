@@ -42,6 +42,8 @@ async fn main() -> Result<(), board::Error> {
         PluginRole::User,
         ["projects:read", "projects:write"],
     );
+    let store = board::BoardStore::open(path, false)?;
+    board::watch_leases(store.clone());
     let app = Router::new()
         .route(
             "/",
@@ -50,7 +52,7 @@ async fn main() -> Result<(), board::Error> {
         .nest(
             "/api/x/agent-board",
             board::router_with(
-                board::BoardStore::open(path, false)?,
+                store,
                 post(
                     |state, Extension(caller): Extension<AuthenticatedCaller>, request| {
                         board::mcp(state, caller, axum::http::HeaderMap::new(), request)

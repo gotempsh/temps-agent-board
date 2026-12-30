@@ -27,6 +27,7 @@ impl ExternalPlugin for Board {
         let store = board::BoardStore::open(ctx.data_dir().join("board.sqlite"), true)
             .expect("initialize board");
         watches::start(store.clone(), ctx.temps().clone());
+        board::watch_leases(store.clone());
         board::router_with(store, axum::routing::post(board::mcp))
     }
 
