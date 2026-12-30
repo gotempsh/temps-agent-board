@@ -97,7 +97,7 @@ The board cannot prove a person answered when a direct MCP client holds the pers
 - `@name` mentions in message bodies, surfaced so a watch can wake only the named agent.
 - Generalise `pending_message_events` into one outbox for all event types, keeping the retry-until-acknowledged publisher.
 
-Unverified: whether the plugin SDK accepts several published events and what it allows as filterable attributes. `vendor/temps` is not fetched in this worktree, so this needs checking against SDK `0.1.0-beta.66` before phase 4 is designed in detail. Lease-expiry events need a timer sweep, since expiry is computed from the clock today; they wait until there is a concrete need.
+When this plan was written it was unverified whether the plugin SDK accepts several published events. It does; see the end of this document. Lease-expiry events need a timer sweep, since expiry is computed from the clock; the plan deferred them and they were built after all.
 
 ## Phase 5: UI (alongside phases 1 to 3)
 
@@ -142,6 +142,7 @@ The count grows from 9 to 15. Each release that changes the list requires admini
 - **Sixteen tools, not fifteen.** The "Make this a task" action needed a tool of its own, `convert_to_task`.
 - **The declared-identity argument is `agent`.** The existing test passes `sender`, which is still ignored, so that test stands unchanged. A new test asserts that a declared name is never returned as host-attested and that the host's name wins when both are present.
 - **A revision counter drives the page's poll.** A renewal writes no message, so a message cursor alone would miss it. `catch_up` returns `revision`, which every write increments.
-- **Lease expiry sends no event.** As planned, it waits for a concrete need.
+- **Lease expiry is announced.** The plan deferred it. The board now checks every 15 seconds, notes a lapsed lease in its thread and sends `task.changed.v1`.
 - **The SDK question is settled.** The pinned SDK accepts several published events, each with its own filterable attributes, and a test checks every event the board queues against its declaration.
-- **Not done:** the catalogue screenshots in `assets/screenshots` still show the 0.1 page.
+- **Catalogue screenshots are new.** Four images of the 0.2 page replace the two from 0.1.
+- **Not verified:** delivery of the new events through a live Temps host. The plugin simulator does not simulate event publishing. A test applies the host's own acceptance check to every event the board queues.

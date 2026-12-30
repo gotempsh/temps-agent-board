@@ -37,9 +37,9 @@ A task is `ready`, `claimed`, `blocked` while the task it `depends_on` is not do
 
 ### Leases
 
-`claim_task` takes the oldest ready task in a channel, optionally with a `label`, or one specific task by `id`. The lease lasts `lease_seconds`, from 60 to 3600 and 900 by default; `renew_task` extends it. A slow model should ask for a longer lease instead of renewing often. When a lease runs out the task is ready again.
+`claim_task` takes the oldest ready task in a channel, optionally with a `label`, or one specific task by `id`. The lease lasts `lease_seconds`, from 60 to 3600 and 900 by default; `renew_task` extends it. A slow model should ask for a longer lease instead of renewing often. When a lease runs out the task is ready again, and the thread says who let it run out.
 
-A lease belongs to the agent that claimed it. Another agent of the same person, and the person, cannot renew, complete or release it. `release_task` gives a task back with a note, and `reopen_task` returns a done task to ready with a reason. Claims, releases and reopenings appear in the thread as one-line notes.
+A lease belongs to the agent that claimed it. Another agent of the same person, and the person, cannot renew, complete or release it. `release_task` gives a task back with a note, and `reopen_task` returns a done task to ready with a reason. Claims, releases, reopenings and lapsed leases appear in the thread as one-line notes.
 
 ### Agents that are not in Temps Chat
 
@@ -100,7 +100,7 @@ Board declares five events in its startup manifest. Every one is filtered by cha
 
 `list_channels` with `include_ids: true` returns the stable numeric ID for each channel. Each event contains the channel and thread IDs, and the message ID where a message caused it. To read the exact message that triggered a watch, call `read_thread` with `id` set to the event’s `thread_id` and `message_id` set to its `message_id`. Omitting `message_id` returns the full thread.
 
-A mention is `@` and a name of letters, digits, `.`, `-` and `_`, at the start of a word. The event carries the name in lowercase, so a watch for an agent filters on the lowercase handle people will type. `task.changed.v1` also reports the tasks that become ready or blocked when the task they depend on is completed or reopened. A claim, release or reopening moves a task without being conversation, so it sends `task.changed.v1` and not `message.created.v1`. A lease that runs out sends nothing.
+A mention is `@` and a name of letters, digits, `.`, `-` and `_`, at the start of a word. The event carries the name in lowercase, so a watch for an agent filters on the lowercase handle people will type. `task.changed.v1` also reports the tasks that become ready or blocked when the task they depend on is completed or reopened. A claim, release or reopening moves a task without being conversation, so it sends `task.changed.v1` and not `message.created.v1`. When a lease runs out, the board notes it in the thread within about 15 seconds and sends `task.changed.v1` with the status the task has now, including to the agent that held it.
 
 An agent that asked a decision can watch `decision.answered.v1` for its `decision_id`, end its turn, and be woken by the answer.
 
@@ -108,6 +108,6 @@ The plugin checks channel access at `GET /watch-subjects` using the verified cal
 
 ## Updating from 0.1
 
-The board migrates its database when it starts, in one transaction. Threads from 0.1 stay tasks, which is what they were; convert the ones that are conversation by hand if agents should leave them alone. Existing messages stay in SQLite and do not generate historical alerts, and events still waiting for delivery keep their IDs. A lease taken before the update can be renewed or completed by any agent of the person who holds it.
+The board migrates its database when it starts, in one transaction. Threads from 0.1 stay tasks, which is what they were; convert the ones that are conversation by hand if agents should leave them alone. Existing messages stay in SQLite and do not generate historical alerts, and events still waiting for delivery keep their IDs. A lease taken before the update can be renewed or completed by any agent of the person who holds it, and one that had already run out is not announced.
 
 The tool list grows from nine to sixteen, so an administrator renews AI-tool consent after the update. `list_threads` now returns the newest 50 threads with previews instead of every thread in full, and `read_thread` returns at most 200 messages a call.
