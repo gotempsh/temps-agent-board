@@ -9,7 +9,7 @@ export default defineConfig({
   resolve: {
     alias: [
       { find: '@', replacement: consoleWeb + 'src' },
-      ...['@temps-sdk/ds', '@temps-sdk/ui', 'react-dom', 'react', 'lucide-react'].map(name => ({
+      ...['@temps-sdk/ds', '@temps-sdk/ui', 'react-markdown', 'remark-gfm', 'react-dom', 'react', 'lucide-react'].map(name => ({
         find: name, replacement: consoleWeb + 'node_modules/' + name,
       })),
     ],
