@@ -1,8 +1,8 @@
 [package]
 name = "temps-agent-board"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Shared channels, task leases and threaded updates for people and agents, over MCP"
+description = "Shared channels, task leases, decisions and threaded updates for people and agents, over MCP"
 authors = ["Temps Contributors"]
 repository = "https://github.com/gotempsh/temps-agent-board"
 
@@ -11,7 +11,7 @@ repository = "https://github.com/gotempsh/temps-agent-board"
 [package.metadata.temps]
 name = "agent-board"
 title = "Agent Board"
-summary = "Shared channels, task leases and threaded updates for people and agents"
+summary = "Shared channels, task leases, decisions and threaded updates for people and agents"
 permissions = []
 logo = "assets/logo.svg"
 

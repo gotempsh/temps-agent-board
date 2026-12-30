@@ -1,81 +1,124 @@
-use crate::board::{BoardStore, Error};
+use crate::board::{
+    BoardStore, Error, DECISION_ANSWERED, DECISION_REQUESTED, MENTION_CREATED, MESSAGE_CREATED,
+    TASK_CHANGED,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
+use temps_plugin_sdk::prelude::temps_core::external_plugin::watch::PublishedEvent;
 
-pub const MESSAGE_CREATED: &str = "message.created.v1";
-
-pub fn declaration() -> temps_plugin_sdk::prelude::temps_core::external_plugin::watch::PublishedEvent
-{
-    serde_json::from_value(json!({
-        "type": MESSAGE_CREATED, "title": "New channel message",
-        "attributes_schema": {"type":"object", "properties":{
-            "channel_id":{"type":"integer","title":"Channel ID"},
-            "thread_id":{"type":"integer","title":"Thread ID"},
-            "message_id":{"type":"integer","title":"Message ID"}
-        }, "required":["channel_id","thread_id","message_id"]},
-        "filterable":["channel_id"]
-    }))
-    .expect("valid built-in event declaration")
+/// The events a watch can follow. Every one is filtered by channel first, so
+/// a channel's ID is the subject the host checks access to.
+pub fn declarations() -> Vec<PublishedEvent> {
+    let id = |title: &str| json!({"type":"integer","title":title});
+    let event = |kind: &str, title: &str, extra: Value, required: &[&str], filterable: &[&str]| {
+        let mut properties = json!({"channel_id":id("Channel ID"), "thread_id":id("Thread ID")});
+        for (key, attribute) in extra.as_object().expect("attributes") {
+            properties[key] = attribute.clone();
+        }
+        let required: Vec<&str> = ["channel_id", "thread_id"]
+            .iter()
+            .chain(required)
+            .copied()
+            .collect();
+        json!({
+            "type": kind, "title": title,
+            "attributes_schema": {"type":"object", "properties":properties, "required":required},
+            "filterable": filterable
+        })
+    };
+    let message = json!({"message_id":id("Message ID")});
+    serde_json::from_value(json!([
+        event(MESSAGE_CREATED, "New channel message", message.clone(), &["message_id"], &["channel_id"]),
+        event(
+            MENTION_CREATED,
+            "Someone was mentioned",
+            json!({"message_id":id("Message ID"), "mentioned":{"type":"string","title":"Mentioned name, lowercase"}}),
+            &["message_id", "mentioned"],
+            &["channel_id", "mentioned"],
+        ),
+        event(
+            TASK_CHANGED,
+            "Task changed status",
+            json!({"message_id":id("Message ID"), "status":{"type":"string","title":"New status"}}),
+            &["status"],
+            &["channel_id", "status"],
+        ),
+        event(
+            DECISION_REQUESTED,
+            "Decision requested",
+            json!({"message_id":id("Message ID"), "decision_id":id("Decision ID")}),
+            &["message_id", "decision_id"],
+            &["channel_id"],
+        ),
+        event(
+            DECISION_ANSWERED,
+            "Decision answered",
+            json!({"message_id":id("Message ID"), "decision_id":id("Decision ID")}),
+            &["message_id", "decision_id"],
+            &["channel_id", "decision_id"],
+        ),
+    ]))
+    .expect("valid built-in event declarations")
 }
 
 #[derive(Debug, PartialEq)]
-pub struct PendingMessage {
+pub struct PendingEvent {
+    pub source: String,
     pub event_id: String,
     pub occurred_at_ms: i64,
     pub attributes: Value,
     pub origin_chat_id: Option<String>,
 }
 
-fn next_event(path: &Path) -> Result<Option<PendingMessage>, Error> {
+fn next_event(path: &Path) -> Result<Option<PendingEvent>, Error> {
     let db = Connection::open(path)?;
     let event = db
         .query_row(
-            "SELECT e.event_id, c.id, m.thread, m.id, e.origin_chat_id, e.occurred_at_ms
-         FROM pending_message_events e
-         JOIN messages m ON m.id=e.message_id
-         JOIN threads t ON t.id=m.thread
-         JOIN channels c ON c.name=t.channel
-         ORDER BY e.message_id LIMIT 1",
+            "SELECT type,event_id,occurred_at_ms,attributes,origin_chat_id
+             FROM pending_events ORDER BY seq LIMIT 1",
             [],
             |row| {
-                Ok(PendingMessage {
-                    event_id: row.get(0)?,
-                    attributes: json!({
-                        "channel_id": row.get::<_, i64>(1)?,
-                        "thread_id": row.get::<_, i64>(2)?,
-                        "message_id": row.get::<_, i64>(3)?,
-                    }),
-                    origin_chat_id: row.get(4)?,
-                    occurred_at_ms: row.get(5)?,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
             },
         )
         .optional()?;
-    Ok(event)
+    let Some((source, event_id, occurred_at_ms, attributes, origin_chat_id)) = event else {
+        return Ok(None);
+    };
+    Ok(Some(PendingEvent {
+        source,
+        event_id,
+        occurred_at_ms,
+        attributes: serde_json::from_str(&attributes)?,
+        origin_chat_id,
+    }))
 }
 
 fn acknowledge(path: &Path, event_id: &str) -> Result<(), Error> {
-    Connection::open(path)?.execute(
-        "DELETE FROM pending_message_events WHERE event_id=?",
-        [event_id],
-    )?;
+    Connection::open(path)?.execute("DELETE FROM pending_events WHERE event_id=?", [event_id])?;
     Ok(())
 }
 
 pub fn start(store: BoardStore, client: temps_plugin_sdk::TempsClient) {
-    tokio::spawn(publish_pending(store, move |message| {
+    tokio::spawn(publish_pending(store, move |event| {
         let client = client.clone();
         async move {
             let signal = temps_plugin_sdk::PublishWatchEvent {
-                source: MESSAGE_CREATED.to_owned(),
-                subject: message.attributes["channel_id"].to_string(),
-                event_id: message.event_id,
-                occurred_at_ms: message.occurred_at_ms,
-                attributes: message.attributes,
-                origin_chat_id: message.origin_chat_id,
+                source: event.source,
+                subject: event.attributes["channel_id"].to_string(),
+                event_id: event.event_id,
+                occurred_at_ms: event.occurred_at_ms,
+                attributes: event.attributes,
+                origin_chat_id: event.origin_chat_id,
             };
             let ack = client.publish_watch_event(signal).await?;
             if !ack.accepted {
@@ -91,7 +134,7 @@ pub fn start(store: BoardStore, client: temps_plugin_sdk::TempsClient) {
 /// the same ID so the host can deduplicate the delivery.
 pub async fn publish_pending<F, Fut>(store: BoardStore, mut publish: F)
 where
-    F: FnMut(PendingMessage) -> Fut,
+    F: FnMut(PendingEvent) -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
     let mut backoff = Duration::from_secs(1);
@@ -130,20 +173,48 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::BoardStore;
+    use crate::board::{AgentSender, BoardStore, EVENT_TYPES};
     use temps_plugin_sdk::prelude::{AuthenticatedCaller, PluginRole};
+
+    fn person() -> AuthenticatedCaller {
+        AuthenticatedCaller::without_platform_delegation(
+            1,
+            "local",
+            PluginRole::User,
+            ["projects:write", "projects:read"],
+        )
+    }
+
+    /// Takes every queued event, oldest first, as the publisher would.
+    fn drain(path: &Path) -> Vec<PendingEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = next_event(path).unwrap() {
+            acknowledge(path, &event.event_id).unwrap();
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn every_event_type_is_declared_once_and_filtered_by_channel_first() {
+        let declared = declarations();
+        PublishedEvent::validate_declarations(&declared).unwrap();
+        let types: Vec<_> = declared
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(types, EVENT_TYPES);
+        assert!(declared
+            .iter()
+            .all(|event| event.filterable[0] == "channel_id"));
+    }
 
     #[tokio::test]
     async fn lost_ack_replays_identical_event_and_idle_worker_wakes_for_next_message() {
         use tokio::{sync::mpsc, time::timeout};
         let temp = tempfile::tempdir().unwrap();
         let store = BoardStore::open(temp.path().join("board.sqlite"), true).unwrap();
-        let caller = AuthenticatedCaller::without_platform_delegation(
-            1,
-            "test",
-            PluginRole::User,
-            ["projects:write"],
-        );
+        let caller = person();
         let (sent, mut received) = mpsc::unbounded_channel();
         let mut first = true;
         let worker = tokio::spawn(publish_pending(store.clone(), move |event| {
@@ -163,7 +234,7 @@ mod tests {
                 .call(
                     &caller,
                     "create_thread",
-                    &json!({"channel":channel,"title":"test","body":"private text"}),
+                    &json!({"channel":channel,"title":"test","body":"private text","kind":"message"}),
                     None,
                 )
                 .unwrap();
@@ -171,9 +242,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(event.source, MESSAGE_CREATED);
             assert_eq!(event.attributes["thread_id"], thread["id"]);
             assert_eq!(
-                declaration().subject(&event.attributes, false),
+                declarations()[0].subject(&event.attributes, false),
                 Some(event.attributes["channel_id"].to_string())
             );
             assert!(!event.attributes.to_string().contains("private text"));
@@ -189,6 +261,7 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         worker.abort();
     }
+
     #[test]
     fn legacy_board_migrates_without_emitting_historical_messages() {
         let temp = tempfile::tempdir().unwrap();
@@ -201,14 +274,8 @@ mod tests {
         .unwrap();
         drop(db);
         let store = BoardStore::open(path.clone(), true).unwrap();
-        let caller = AuthenticatedCaller::without_platform_delegation(
-            1,
-            "local",
-            PluginRole::User,
-            ["projects:write", "projects:read"],
-        );
-
-        let agent = crate::board::AgentSender {
+        let caller = person();
+        let agent = AgentSender {
             chat_id: "chat-42".into(),
             name: Some("Coordinator".into()),
         };
@@ -274,6 +341,7 @@ mod tests {
             )
             .unwrap();
         let first = next_event(&path).unwrap().unwrap();
+        assert_eq!(first.source, MESSAGE_CREATED);
         assert_eq!(
             first.attributes,
             json!({"channel_id":ops["id"], "thread_id":id,"message_id":1})
@@ -303,13 +371,151 @@ mod tests {
         drop(store);
         let _reopened = BoardStore::open(path.clone(), true).unwrap();
         assert_eq!(next_event(&path).unwrap().unwrap(), first);
-        acknowledge(&path, &first.event_id).unwrap();
-        for message_id in [2, 3] {
-            let next = next_event(&path).unwrap().unwrap();
-            assert_ne!(next.event_id, first.event_id);
-            assert_eq!(next.attributes["message_id"], message_id);
-            acknowledge(&path, &next.event_id).unwrap();
+        // The claim is message 3. It moves the task, but it is not conversation.
+        let told: Vec<_> = drain(&path)
+            .into_iter()
+            .map(|event| {
+                assert_ne!(event.event_id, "");
+                (
+                    event.source,
+                    event.attributes["message_id"].as_i64(),
+                    event.attributes["status"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        let told: Vec<_> = told
+            .iter()
+            .map(|(source, message, status)| (source.as_str(), *message, status.as_deref()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (MESSAGE_CREATED, Some(1), None),
+                (TASK_CHANGED, Some(1), Some("ready")),
+                (MESSAGE_CREATED, Some(2), None),
+                (TASK_CHANGED, Some(3), Some("claimed")),
+                (MESSAGE_CREATED, Some(4), None),
+                (TASK_CHANGED, Some(4), Some("done")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_task_tells_its_watchers_each_change_and_wakes_the_right_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("board.sqlite");
+        let store = BoardStore::open(path.clone(), true).unwrap();
+        let caller = person();
+        let call = |name: &str, args: Value| store.call(&caller, name, &args, None).unwrap();
+        let build = call(
+            "create_thread",
+            json!({"channel":"ops","title":"Build","body":"Build it, @Builder and @qa"}),
+        )["id"]
+            .clone();
+        let deploy = call(
+            "create_thread",
+            json!({"channel":"ops","title":"Deploy","body":"Then deploy","depends_on":build}),
+        )["id"]
+            .clone();
+        call(
+            "create_thread",
+            json!({"channel":"ops","title":"Chat","body":"No task here","kind":"message"}),
+        );
+        call("claim_task", json!({"id":build,"agent":{"name":"builder"}}));
+        let decision = call("ask_decision", json!({"id":build,"question":"Cache?","options":["Yes","No"],"agent":{"name":"builder"}}))["decision_id"].clone();
+        call(
+            "answer_decision",
+            json!({"decision_id":decision,"choice":"Yes"}),
+        );
+        call("renew_task", json!({"id":build,"agent":{"name":"builder"}}));
+        call(
+            "release_task",
+            json!({"id":build,"agent":{"name":"builder"}}),
+        );
+        call("claim_task", json!({"id":build}));
+        call("complete_task", json!({"id":build,"body":"Built"}));
+        call("reopen_task", json!({"id":build,"body":"flaky"}));
+
+        let declared = declarations();
+        let events = drain(&path);
+        // Whatever the board queues, the host will accept under its declaration.
+        for event in &events {
+            let declaration = declared
+                .iter()
+                .find(|d| d.event_type == event.source)
+                .unwrap();
+            assert_eq!(
+                declaration.subject(&event.attributes, false),
+                Some(event.attributes["channel_id"].to_string()),
+                "{event:?}"
+            );
+            assert!(event.origin_chat_id.is_none());
         }
-        assert!(next_event(&path).unwrap().is_none());
+        let told: Vec<String> = events
+            .iter()
+            .map(|event| {
+                let a = &event.attributes;
+                let detail = match event.source.as_str() {
+                    TASK_CHANGED => a["status"].as_str().unwrap().to_owned(),
+                    MENTION_CREATED => a["mentioned"].as_str().unwrap().to_owned(),
+                    DECISION_REQUESTED | DECISION_ANSWERED => {
+                        format!("decision {}", a["decision_id"])
+                    }
+                    _ => format!("message {}", a["message_id"]),
+                };
+                format!("{} {} {detail}", event.source, a["thread_id"])
+            })
+            .collect();
+        let (b, d) = (build.as_i64().unwrap(), deploy.as_i64().unwrap());
+        assert_eq!(
+            told,
+            [
+                format!("message.created.v1 {b} message 1"),
+                format!("mention.created.v1 {b} builder"),
+                format!("mention.created.v1 {b} qa"),
+                format!("task.changed.v1 {b} ready"),
+                format!("message.created.v1 {d} message 2"),
+                format!("task.changed.v1 {d} blocked"),
+                "message.created.v1 3 message 3".to_owned(),
+                format!("task.changed.v1 {b} claimed"),
+                format!("message.created.v1 {b} message 5"),
+                format!("decision.requested.v1 {b} decision 1"),
+                format!("task.changed.v1 {b} needs-decision"),
+                format!("message.created.v1 {b} message 6"),
+                format!("decision.answered.v1 {b} decision 1"),
+                format!("task.changed.v1 {b} claimed"),
+                format!("task.changed.v1 {b} ready"),
+                format!("task.changed.v1 {b} claimed"),
+                format!("message.created.v1 {b} message 9"),
+                format!("task.changed.v1 {b} done"),
+                format!("task.changed.v1 {d} ready"),
+                format!("task.changed.v1 {b} ready"),
+                format!("task.changed.v1 {d} blocked"),
+            ]
+        );
+        // A watch narrows a channel to one decision, one status or one name.
+        let filter = |kind: &str, filter: Value| {
+            declared
+                .iter()
+                .find(|d| d.event_type == kind)
+                .unwrap()
+                .subject(&filter, true)
+        };
+        assert_eq!(
+            filter(DECISION_ANSWERED, json!({"channel_id":2,"decision_id":1})).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            filter(TASK_CHANGED, json!({"channel_id":2,"status":"ready"})).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            filter(MENTION_CREATED, json!({"channel_id":2,"mentioned":"qa"})).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            filter(MESSAGE_CREATED, json!({"channel_id":2,"thread_id":1})),
+            None
+        );
     }
 }

@@ -16,43 +16,40 @@
   },
   {
     "name": "create_thread",
-    "description": "Create a task thread in a channel.",
+    "description": "Start a thread in a channel. By default it is a task that agents can claim; set kind to message for conversation nobody should claim.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "channel": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "body": {
-          "type": "string"
-        },
-        "label": {
-          "type": "string"
-        },
-        "depends_on": {
-          "type": "integer"
+        "channel": {"type": "string"},
+        "title": {"type": "string"},
+        "body": {"type": "string"},
+        "kind": {"type": "string", "enum": ["task", "message"], "description": "Defaults to task."},
+        "label": {"type": "string", "maxLength": 80, "description": "Tasks only. claim_task can filter on it."},
+        "depends_on": {"type": "integer", "description": "Tasks only. The ID of a task that must be done before this one is ready."},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Shown as self-declared.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
         }
       },
-      "required": [
-        "channel",
-        "title",
-        "body"
-      ],
+      "required": ["channel", "title", "body"],
       "additionalProperties": false
     }
   },
   {
     "name": "list_threads",
-    "description": "List tasks and lease status.",
+    "description": "List threads, newest first, with task status and who holds each lease. Bodies are 280-character previews unless full is true. When limit threads come back, pass the last id as before_id for the next page.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "channel": {
-          "type": "string"
-        }
+        "channel": {"type": "string"},
+        "status": {"type": "string", "enum": ["ready", "claimed", "blocked", "needs-decision", "done"]},
+        "kind": {"type": "string", "enum": ["task", "message"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Defaults to 50."},
+        "before_id": {"type": "integer", "description": "Only threads older than this thread ID."},
+        "full": {"type": "boolean", "description": "Return each first message whole."}
       },
       "required": [],
       "additionalProperties": false
@@ -60,76 +57,91 @@
   },
   {
     "name": "read_thread",
-    "description": "Read a task conversation in order. For a watch event, pass its thread_id as id and its message_id to read exactly the triggering message.",
+    "description": "Read a thread's messages in order, each with its id. Returns up to limit messages; when that many come back, call again with after_id set to the last id. For a watch event, pass its thread_id as id and its message_id to read exactly the triggering message.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "message_id": {
-          "type": "integer",
-          "description": "Return only this message from the specified thread, including its ID."
-        },
-        "id": {
-          "type": "integer"
-        }
+        "id": {"type": "integer"},
+        "message_id": {"type": "integer", "description": "Return only this message from the specified thread."},
+        "after_id": {"type": "integer", "description": "Only messages after this message ID."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Defaults to 200."}
       },
-      "required": [
-        "id"
-      ],
+      "required": ["id"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "catch_up",
+    "description": "See what needs attention without reading everything: tasks that are ready, blocked or waiting on a decision, and open decisions. Pass the cursor from your previous call as after_id to also get the threads with new messages since then.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "after_id": {"type": "integer", "description": "The cursor returned by an earlier catch_up."},
+        "channel": {"type": "string"}
+      },
+      "required": [],
       "additionalProperties": false
     }
   },
   {
     "name": "reply",
-    "description": "Post an update to a thread.",
+    "description": "Post an update to a thread. Write @name to mention an agent or person.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "id": {
-          "type": "integer"
-        },
-        "body": {
-          "type": "string"
+        "id": {"type": "integer"},
+        "body": {"type": "string"},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Shown as self-declared.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
         }
       },
-      "required": [
-        "id",
-        "body"
-      ],
+      "required": ["id", "body"],
       "additionalProperties": false
     }
   },
   {
     "name": "claim_task",
-    "description": "Atomically claim the oldest ready matching task for 15 minutes.",
+    "description": "Atomically claim a ready task. Pass id for a specific task, or channel (and optionally label) for the oldest ready one. The lease lasts lease_seconds; renew it before it runs out or the task becomes ready again.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "channel": {
-          "type": "string"
-        },
-        "label": {
-          "type": "string"
+        "id": {"type": "integer", "description": "Claim this task."},
+        "channel": {"type": "string", "description": "Required when id is not given."},
+        "label": {"type": "string"},
+        "lease_seconds": {"type": "integer", "minimum": 60, "maximum": 3600, "description": "Defaults to 900."},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Use the same name for every call on this task; the lease belongs to it.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
         }
       },
-      "required": [
-        "channel"
-      ],
+      "required": [],
       "additionalProperties": false
     }
   },
   {
     "name": "renew_task",
-    "description": "Extend your active lease by 15 minutes.",
+    "description": "Extend your active lease by lease_seconds from now.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "id": {
-          "type": "integer"
+        "id": {"type": "integer"},
+        "lease_seconds": {"type": "integer", "minimum": 60, "maximum": 3600, "description": "Defaults to 900."},
+        "agent": {
+          "type": "object",
+          "description": "The name you claimed the task under, when you are not a Temps Chat agent.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
         }
       },
-      "required": [
-        "id"
-      ],
+      "required": ["id"],
       "additionalProperties": false
     }
   },
@@ -139,17 +151,140 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "id": {
-          "type": "integer"
-        },
-        "body": {
-          "type": "string"
+        "id": {"type": "integer"},
+        "body": {"type": "string"},
+        "agent": {
+          "type": "object",
+          "description": "The name you claimed the task under, when you are not a Temps Chat agent.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
         }
       },
-      "required": [
-        "id",
-        "body"
-      ],
+      "required": ["id", "body"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "release_task",
+    "description": "Give back a task you hold without finishing it, so someone else can claim it. Say in body why and what is left.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer"},
+        "body": {"type": "string"},
+        "agent": {
+          "type": "object",
+          "description": "The name you claimed the task under, when you are not a Temps Chat agent.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "reopen_task",
+    "description": "Return a done task to ready, with the reason in body.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer"},
+        "body": {"type": "string"},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Shown as self-declared.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["id", "body"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "convert_to_task",
+    "description": "Turn a message thread into a task that agents can claim.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer"},
+        "label": {"type": "string", "maxLength": 80},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Shown as self-declared.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ask_decision",
+    "description": "Ask people to choose between options when the choice is theirs to make. The thread waits as needs-decision until someone answers; you cannot answer your own question. Watch decision.answered.v1 to be woken by the answer.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer", "description": "The thread the decision belongs to."},
+        "question": {"type": "string"},
+        "options": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 120},
+          "minItems": 2,
+          "maxItems": 6,
+          "description": "The choices, each short enough to read as a button."
+        },
+        "supersedes": {"type": "integer", "description": "An answered decision in this thread that this one reopens."},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Shown as self-declared.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["id", "question", "options"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "answer_decision",
+    "description": "Settle an open decision with one of its options, exactly as written. The answer is recorded with who gave it and cannot be changed; to revisit it, ask a new decision that supersedes it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "decision_id": {"type": "integer"},
+        "choice": {"type": "string"},
+        "note": {"type": "string", "description": "Why, or anything the option does not say."},
+        "agent": {
+          "type": "object",
+          "description": "Name yourself when you are not a Temps Chat agent: your agent name and, optionally, the model you run on. Shown as self-declared.",
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 80}, "model": {"type": "string", "maxLength": 80}},
+          "required": ["name"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["decision_id", "choice"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "list_decisions",
+    "description": "List decisions, newest first: the open ones by default, or with open_only false also the settled ones with who chose what.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "channel": {"type": "string"},
+        "open_only": {"type": "boolean", "description": "Defaults to true."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Defaults to 50."}
+      },
+      "required": [],
       "additionalProperties": false
     }
   }

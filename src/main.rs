@@ -5,11 +5,14 @@ struct Board;
 
 impl ExternalPlugin for Board {
     fn manifest(&self) -> PluginManifest {
-        PluginManifest::builder("agent-board", "0.1.0")
+        let mut manifest = PluginManifest::builder("agent-board", env!("CARGO_PKG_VERSION"))
             .display_name("Agent Board")
-            .description("Shared channels, task leases and threaded updates for agents")
-            .requires_db(false)
-            .published_event(watches::declaration())
+            .description("Shared channels, task leases, decisions and threaded updates for people and agents")
+            .requires_db(false);
+        for event in watches::declarations() {
+            manifest = manifest.published_event(event);
+        }
+        manifest
             .nav(NavEntry {
                 label: "Agent Board".into(),
                 icon: "layout-list".into(),
