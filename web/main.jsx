@@ -420,6 +420,7 @@ function Board() {
   }, [channel, depth, selected, settled])
   useEffect(() => {
     refresh()
+    let current = true
     // Asking for the revision is cheap; the lists are read only when it moved.
     const timer = setInterval(async () => {
       if (document.hidden) return
@@ -428,9 +429,11 @@ function Board() {
       // what is on screen may be an earlier view, and only a load that
       // succeeds takes the error away.
       try { if ((await call('catch_up')).revision === seen.current && !failed.current) return } catch { /* refresh reports it */ }
-      refresh()
+      // The view may have changed while that was asked. Its own effect loads
+      // it, and this `refresh` would load the view that was left.
+      if (current) refresh()
     }, 5000)
-    return () => clearInterval(timer)
+    return () => { current = false; clearInterval(timer) }
   }, [refresh])
   const channels = data?.channels || []
   const tasks = data?.tasks || []
