@@ -37,18 +37,30 @@ CREATE TABLE decisions (
 );
 CREATE INDEX decision_thread ON decisions(thread);
 
+-- A lease does not run out while its task waits on a decision: the holder
+-- may have ended its turn until the answer, and a person takes as long as
+-- they take. `held` is a lease that is running, or one that was when the
+-- wait began (`lapse_told` marks a lease whose end was already announced).
+-- `lease_expires` is absent during the wait, because no clock is running.
 DROP VIEW IF EXISTS overview;
 CREATE VIEW overview AS
 SELECT t.id,t.channel,t.title,t.label,t.dependency,t.kind,
-  CASE WHEN t.kind='task' AND (t.done OR t.expires>unixepoch()) THEN t.owner END AS owner,
-  CASE WHEN t.kind='task' AND (t.done OR t.expires>unixepoch()) THEN t.holder END AS holder,
-  CASE WHEN t.kind='task' AND NOT t.done AND t.expires>unixepoch() THEN t.expires END AS lease_expires,
+  CASE WHEN t.kind='task' AND (t.done OR t.held) THEN t.owner END AS owner,
+  CASE WHEN t.kind='task' AND (t.done OR t.held) THEN t.holder END AS holder,
+  CASE WHEN t.kind='task' AND NOT t.done AND NOT t.waiting AND t.expires>unixepoch() THEN t.expires END AS lease_expires,
   CASE WHEN t.kind<>'task' THEN NULL
        WHEN t.done THEN 'done'
-       WHEN EXISTS(SELECT 1 FROM decisions d WHERE d.thread=t.id AND d.choice IS NULL) THEN 'needs-decision'
+       WHEN t.waiting THEN 'needs-decision'
        WHEN parent.done=0 THEN 'blocked'
-       WHEN t.expires>unixepoch() THEN 'claimed' ELSE 'ready' END AS status
-FROM threads t LEFT JOIN threads parent ON t.dependency=parent.id;
+       WHEN t.expires>unixepoch() THEN 'claimed' ELSE 'ready' END AS status,
+  t.held
+FROM (
+  SELECT w.*, coalesce(w.expires>unixepoch() OR (w.waiting AND w.expires>0 AND w.lapse_told=0), 0) AS held
+  FROM (
+    SELECT threads.*, EXISTS(SELECT 1 FROM decisions d WHERE d.thread=threads.id AND d.choice IS NULL) AS waiting
+    FROM threads
+  ) w
+) t LEFT JOIN threads parent ON t.dependency=parent.id;
 
 -- Counts every write, so a client can ask whether anything changed.
 CREATE TABLE board_state (id INTEGER PRIMARY KEY CHECK (id=1), revision INTEGER NOT NULL);

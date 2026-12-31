@@ -10,6 +10,7 @@
 //! What this does not cover: the proxy that authenticates a caller (the calls
 //! here carry the headers that proxy would set), and the step after a
 //! delivery is recorded, where the host tells or wakes the watching chat.
+//! A lease held through a slow decision is covered by the plugin's own tests.
 //!
 //! Run it with `checks/host-delivery/run.sh`. Pass `--no-lapse` to skip the
 //! 80 second wait for a lease to run out.
@@ -270,6 +271,12 @@ async fn main() -> Result<()> {
     .await?;
     watch(9912, "decision.requested.v1", json!({"channel_id":ops})).await?;
     watch(9913, "message.created.v1", json!({"channel_id":ops})).await?;
+    watch(
+        9913,
+        "task.changed.v1",
+        json!({"channel_id":ops,"status":"ready"}),
+    )
+    .await?;
     watch(9914, "message.created.v1", json!({"channel_id":elsewhere})).await?;
     watch(
         9914,
@@ -290,6 +297,15 @@ async fn main() -> Result<()> {
             json!({"channel":"ops","title":"Hello","body":"just saying hello","kind":"message"}),
         )
         .await?;
+    let dependent = board
+        .call(
+            2,
+            None,
+            "create_thread",
+            json!({"channel":"ops","title":"Announce it","body":"once it has shipped","kind":"task","depends_on":task}),
+        )
+        .await?["id"]
+        .clone();
     board
         .call(
             1,
@@ -326,6 +342,16 @@ async fn main() -> Result<()> {
         )
         .await?;
     if lapse {
+        // The answer gave the agent a full lease to carry on with. Cut it
+        // short, so that this run sees it end.
+        board
+            .call(
+                1,
+                agent,
+                "renew_task",
+                json!({"id":task,"lease_seconds":60}),
+            )
+            .await?;
         println!("waiting for the 60 second lease to run out");
         tokio::time::sleep(Duration::from_secs(80)).await;
         board
@@ -415,18 +441,19 @@ async fn main() -> Result<()> {
     }
     ensure!(trouble.is_empty(), "the plugin logged trouble");
     ensure!(left == 0, "the host left {left} events unacknowledged");
-    // Three events for the task, one for the greeting, one for the claim,
-    // three each for the question and the answer, two for the result, and
-    // two more when the lease ran out and the task was claimed again.
-    let queued = if lapse { 15 } else { 13 };
+    // Three events for the task, one for the greeting, two for the task that
+    // waits on it, one for the claim, three each for the question and the
+    // answer, two for the result and one for what it unblocked, and two more
+    // when the lease ran out and the task was claimed again.
+    let queued = if lapse { 18 } else { 16 };
     ensure!(
         total == queued,
         "the host has {total} receipts for {queued} queued events"
     );
-    // Five posts were made in ops: two first messages, the question, the
+    // Six posts were made in ops: three first messages, the question, the
     // answer and the result.
     ensure!(
-        count("chat-a", "message.created.v1", &any) == 5,
+        count("chat-a", "message.created.v1", &any) == 6,
         "chat-a should hear every message in ops"
     );
     ensure!(
@@ -442,10 +469,10 @@ async fn main() -> Result<()> {
             == 0,
         "origin chat was told of its own event"
     );
-    // The greeting and the answer are another person's; so is the result when
-    // that person finished the task after the lease ran out.
+    // The greeting, the waiting task and the answer are another person's; so
+    // is the result when that person finished the task after the lease ran out.
     ensure!(
-        count("chat-agent", "message.created.v1", &any) == if lapse { 3 } else { 2 },
+        count("chat-agent", "message.created.v1", &any) == if lapse { 4 } else { 3 },
         "the agent's chat should hear only the messages of others"
     );
     ensure!(
@@ -465,13 +492,28 @@ async fn main() -> Result<()> {
     );
     let ready_changes = count("chat-b", "task.changed.v1", &|_, a| a["status"] == "ready");
     ensure!(
-        ready_changes == if lapse { 2 } else { 1 },
+        ready_changes == if lapse { 3 } else { 2 },
         "ready changes: {ready_changes}"
+    );
+    // Whoever finished the task, its chat hears of the task that unblocked:
+    // that change is not its own act, so it carries no origin.
+    ensure!(
+        count("chat-agent", "task.changed.v1", &|origin, a| a["thread_id"]
+            == dependent
+            && a["status"] == "ready"
+            && origin == "-")
+            == 1,
+        "the agent's chat hears what finishing the task unblocked"
+    );
+    ensure!(
+        count("chat-agent", "task.changed.v1", &any) == if lapse { 2 } else { 1 },
+        "the agent's chat is not told that the task it made itself is ready"
     );
     if lapse {
         ensure!(
-            count("chat-b", "task.changed.v1", &|origin, a| a["status"]
-                == "ready"
+            count("chat-b", "task.changed.v1", &|origin, a| a["thread_id"]
+                == task
+                && a["status"] == "ready"
                 && origin == "-")
                 == 1,
             "the lapsed lease reaches the watcher with no origin"

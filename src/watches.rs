@@ -523,6 +523,32 @@ mod tests {
             .unwrap();
         assert!(declaration.subject(&last.attributes, false).is_some());
 
+        // The chat that finishes a task is told what that unblocked: the
+        // change to the waiting task was not its own act.
+        store
+            .call(&caller, "claim_task", &json!({"id":build}), Some(&builder))
+            .unwrap();
+        store
+            .call(
+                &caller,
+                "complete_task",
+                &json!({"id":build,"body":"Built again"}),
+                Some(&builder),
+            )
+            .unwrap();
+        let finished = drain(&path);
+        let told: Vec<_> = finished[finished.len() - 2..]
+            .iter()
+            .map(|event| {
+                (
+                    event.attributes["thread_id"].as_i64().unwrap(),
+                    event.attributes["status"].as_str().unwrap(),
+                    event.origin_chat_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(told, [(b, "done", Some("chat-7")), (d, "ready", None)]);
+
         // A watch narrows a channel to one decision, one status or one name.
         let filter = |kind: &str, filter: Value| {
             declared

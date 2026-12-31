@@ -174,8 +174,9 @@ impl BoardStore {
         let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lapsed = tx
             .prepare(
-                "SELECT id,owner,holder FROM threads WHERE kind='task' AND done=0
-                 AND expires>0 AND expires<=unixepoch() AND lapse_told=0 ORDER BY id",
+                "SELECT t.id,t.owner,t.holder FROM threads t JOIN overview o ON o.id=t.id
+                 WHERE t.kind='task' AND t.done=0 AND t.expires>0 AND t.expires<=unixepoch()
+                 AND t.lapse_told=0 AND NOT o.held ORDER BY t.id",
             )?
             .query_map([], |row| {
                 Ok((
@@ -657,9 +658,12 @@ fn page(args: &Value) -> Result<Option<i64>, Error> {
 /// unless the caller asks for a page, so a client written for 0.1 sees no less.
 const EVERYTHING: i64 = -1;
 
+/// How long a lease runs when its holder names no length.
+const DEFAULT_LEASE: i64 = 900;
+
 fn lease(args: &Value) -> Result<i64, Error> {
     match integer(args, "lease_seconds")? {
-        None => Ok(900),
+        None => Ok(DEFAULT_LEASE),
         Some(seconds) if (60..=3600).contains(&seconds) => Ok(seconds),
         Some(_) => Err("lease_seconds must be between 60 and 3600".into()),
     }
@@ -802,18 +806,24 @@ impl Session<'_, '_> {
             .query_map([thread], |row| row.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         for id in waiting {
-            self.task_changed(id, None)?;
+            if let Some(status) = self.status(id)? {
+                // No origin: the chat that finished or reopened the task did
+                // not touch these, and should hear what became of them too.
+                queue_event(self.tx, TASK_CHANGED, id, json!({"status":status}), None)?;
+            }
         }
         Ok(())
     }
 
-    /// Applies `change` only while this author holds the task's lease. A lease
-    /// taken before holders were recorded belongs to any agent of its user.
+    /// Applies `change` only while this author holds the task's lease, which
+    /// includes the time the task waits on a decision. A lease taken before
+    /// holders were recorded belongs to any agent of its user.
     fn while_held(&self, thread: i64, change: &str) -> Result<(), Error> {
         let changed = self.tx.execute(
             &format!(
                 "UPDATE threads SET {change} WHERE id=?3 AND kind='task' AND done=0
-                 AND expires>unixepoch() AND owner=?1 AND (owner_agent IS ?2 OR holder IS NULL)"
+                 AND (SELECT held FROM overview WHERE id=?3)
+                 AND owner=?1 AND (owner_agent IS ?2 OR holder IS NULL)"
             ),
             params![self.author.caller.user_id, self.author.key(), thread],
         )?;
@@ -1033,14 +1043,34 @@ fn run(
                 "revision":tx.query_row("SELECT revision FROM board_state", [], |row| row.get::<_,i64>(0))?
             });
             if let Some(after) = integer(args, "after_id")? {
+                // One answer names at most 50 threads. When more have changed
+                // it covers the oldest changes only and its cursor stops where
+                // they end, so the next call continues without a gap.
+                let beyond: Option<i64> = tx
+                    .query_row(
+                        "SELECT min(m.id) FROM threads t JOIN messages m ON m.thread=t.id AND m.id>?1
+                         WHERE (?2 IS NULL OR t.channel=?2)
+                         GROUP BY t.id ORDER BY min(m.id) LIMIT 1 OFFSET 50",
+                        params![after, channel],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let through = match beyond {
+                    Some(beyond) => {
+                        summary["cursor"] = json!(beyond - 1);
+                        summary["more_updated"] = json!(true);
+                        beyond - 1
+                    }
+                    None => i64::MAX,
+                };
                 let mut statement = tx.prepare(
                     "SELECT t.id,t.channel,t.title,t.kind,t.status,count(m.id),max(m.id)
-                     FROM overview t JOIN messages m ON m.thread=t.id AND m.id>?1
+                     FROM overview t JOIN messages m ON m.thread=t.id AND m.id>?1 AND m.id<=?3
                      WHERE (?2 IS NULL OR t.channel=?2)
-                     GROUP BY t.id ORDER BY max(m.id) DESC LIMIT 51",
+                     GROUP BY t.id ORDER BY max(m.id) DESC",
                 )?;
-                let mut updated = statement
-                    .query_map(params![after, channel], |row| {
+                let updated = statement
+                    .query_map(params![after, channel, through], |row| {
                         let mut thread = json!({
                             "id":row.get::<_,i64>(0)?, "channel":row.get::<_,String>(1)?,
                             "title":row.get::<_,String>(2)?, "kind":row.get::<_,String>(3)?,
@@ -1052,10 +1082,6 @@ fn run(
                         Ok(thread)
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                if updated.len() > 50 {
-                    updated.truncate(50);
-                    summary["more_updated"] = json!(true);
-                }
                 summary["updated"] = json!(updated);
             }
             let mut counts = serde_json::Map::new();
@@ -1315,6 +1341,16 @@ fn run(
             tx.execute(
                 "UPDATE decisions SET choice=?,note=?,answer_message=?,answered_via=? WHERE id=?",
                 params![choice, note, message, board.author.via(), decision],
+            )?;
+            // The wait is over, so the lease's clock runs again. A lease that
+            // was held through the wait (taken, and its end never announced)
+            // gets a full default lease from now, for its holder to pick the
+            // task back up.
+            tx.execute(
+                "UPDATE threads SET expires=max(expires,unixepoch()+?2) WHERE id=?1 AND done=0
+                 AND expires>0 AND lapse_told=0
+                 AND NOT EXISTS(SELECT 1 FROM decisions WHERE thread=?1 AND choice IS NULL)",
+                params![id, DEFAULT_LEASE],
             )?;
             board.emit(
                 DECISION_ANSWERED,
@@ -1954,6 +1990,147 @@ mod tests {
         // A renewal writes no message, yet a client can still see the board moved.
         call("renew_task", json!({"id":first}));
         assert!(call("catch_up", json!({}))["revision"].as_i64() > now["revision"].as_i64());
+    }
+
+    #[test]
+    fn catch_up_pages_through_more_than_fifty_changed_threads() {
+        let (_dir, store) = board();
+        let me = person(1);
+        let call = |name: &str, args: Value| store.call(&me, name, &args, None).unwrap();
+        let start = call("catch_up", json!({}))["cursor"].clone();
+        for number in 1..=55 {
+            call(
+                "create_thread",
+                json!({"channel":"ops","title":format!("Note {number}"),"body":"x","kind":"message"}),
+            );
+        }
+        // The oldest thread also has the newest message.
+        call("reply", json!({"id":1,"body":"later"}));
+
+        let first = call("catch_up", json!({"after_id":start}));
+        assert_eq!(first["updated"].as_array().unwrap().len(), 50);
+        assert_eq!(
+            (&first["more_updated"], &first["cursor"]),
+            (&json!(true), &json!(50))
+        );
+        let rest = call("catch_up", json!({"after_id":first["cursor"]}));
+        assert_eq!(rest["updated"].as_array().unwrap().len(), 6);
+        assert!(rest.get("more_updated").is_none());
+        assert_eq!(rest["cursor"], 56);
+
+        // Between them the two answers report every message once, and a
+        // thread with messages in both parts is named in both.
+        let messages = |page: &Value| -> i64 {
+            page["updated"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|thread| thread["new_messages"].as_i64().unwrap())
+                .sum()
+        };
+        assert_eq!(messages(&first) + messages(&rest), 56);
+        let oldest = |page: &Value| {
+            page["updated"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|thread| thread["id"] == 1)
+                .map(|thread| thread["last_message_id"].clone())
+        };
+        assert_eq!(
+            (oldest(&first), oldest(&rest)),
+            (Some(json!(1)), Some(json!(56)))
+        );
+        assert_eq!(
+            call("catch_up", json!({"after_id":rest["cursor"]}))["updated"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn a_lease_is_held_while_its_task_waits_on_a_decision() {
+        let (dir, store) = board();
+        let (me, other) = (person(1), person(2));
+        let worker = chat("7", "Worker");
+        let by_worker = |name: &str, args: Value| store.call(&me, name, &args, Some(&worker));
+        let id = store
+            .call(
+                &me,
+                "create_thread",
+                &json!({"channel":"ops","title":"Ship","body":"Ship it"}),
+                None,
+            )
+            .unwrap()["id"]
+            .clone();
+        by_worker("claim_task", json!({"id":id,"lease_seconds":60})).unwrap();
+        let ask = || {
+            by_worker(
+                "ask_decision",
+                json!({"id":id,"question":"Roll out now?","options":["Yes","No"]}),
+            )
+            .unwrap()["decision_id"]
+                .clone()
+        };
+        let answer = |decision: &Value| {
+            store
+                .call(
+                    &other,
+                    "answer_decision",
+                    &json!({"decision_id":decision,"choice":"Yes"}),
+                    None,
+                )
+                .unwrap()
+        };
+        let db = Connection::open(dir.path().join("board.sqlite")).unwrap();
+        let run_out = || {
+            db.execute("UPDATE threads SET expires=unixepoch()-1", [])
+                .unwrap()
+        };
+        let task = || store.call(&me, "list_threads", &json!({}), None).unwrap()[0].clone();
+
+        // The person takes longer than the lease. Nothing is noted, the task
+        // stays the worker's, shows no clock, and nobody else can take it.
+        let decision = ask();
+        run_out();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 0);
+        let waiting = task();
+        assert_eq!(
+            (&waiting["status"], &waiting["owner"]),
+            (&json!("needs-decision"), &json!(1))
+        );
+        assert_eq!(waiting["holder"]["name"], "Worker");
+        assert!(waiting.get("lease_expires").is_none());
+        assert_eq!(
+            refusal(store.call(&other, "claim_task", &json!({"id":id}), None)),
+            "Task is needs-decision"
+        );
+
+        // The answer starts the clock again with a full default lease, so the
+        // worker it wakes can carry on.
+        answer(&decision);
+        let now: i64 = db
+            .query_row("SELECT unixepoch()", [], |row| row.get(0))
+            .unwrap();
+        let answered = task();
+        assert_eq!(answered["status"], "claimed");
+        let left = answered["lease_expires"].as_i64().unwrap() - now;
+        assert!((890..=900).contains(&left), "{left}");
+        by_worker("renew_task", json!({"id":id})).unwrap();
+
+        // With nothing left to wait for, the lease runs out like any other.
+        run_out();
+        assert_eq!(store.note_lapsed_leases().unwrap(), 1);
+        assert_eq!(task()["status"], "ready");
+
+        // A question does not bring back a lease whose end was announced.
+        let late = ask();
+        assert!(task().get("holder").is_none());
+        answer(&late);
+        assert_eq!(task()["status"], "ready");
+        assert_eq!(
+            refusal(by_worker("renew_task", json!({"id":id}))),
+            "Active lease required"
+        );
     }
 
     #[test]

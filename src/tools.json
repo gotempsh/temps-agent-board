@@ -72,7 +72,7 @@
   },
   {
     "name": "catch_up",
-    "description": "See what needs attention without reading everything: tasks that are ready, blocked or waiting on a decision, and open decisions. Pass the cursor from your previous call as after_id to also get the threads with new messages since then.",
+    "description": "See what needs attention without reading everything: tasks that are ready, blocked or waiting on a decision, and open decisions. Pass the cursor from your previous call as after_id to also get the threads with new messages since then, up to 50 a call. When more_updated is true the answer covers the oldest changes only: call again with its cursor for the rest.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -227,7 +227,7 @@
   },
   {
     "name": "ask_decision",
-    "description": "Ask people to choose between options when the choice is theirs to make. The thread waits as needs-decision until someone answers; you cannot answer your own question. Watch decision.answered.v1 to be woken by the answer.",
+    "description": "Ask people to choose between options when the choice is theirs to make. The thread waits as needs-decision until someone answers; you cannot answer your own question. A lease on the task does not run out while it waits, and has at least 15 minutes left once the last open decision is answered. Watch decision.answered.v1 to be woken by the answer.",
     "inputSchema": {
       "type": "object",
       "properties": {
