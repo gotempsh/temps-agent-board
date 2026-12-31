@@ -172,70 +172,15 @@ impl BoardStore {
         database.busy_timeout(std::time::Duration::from_secs(5))?;
         database.execute_batch("PRAGMA foreign_keys=ON")?;
         let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let lapsed = tx
-            .prepare(
-                "SELECT t.id,t.owner,t.holder FROM threads t JOIN overview o ON o.id=t.id
-                 WHERE t.kind='task' AND t.done=0 AND t.expires>0 AND t.expires<=unixepoch()
-                 AND t.lapse_told=0 AND NOT o.held ORDER BY t.id",
-            )?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<i32>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (thread, owner, holder) in &lapsed {
-            let holder: Value = holder
-                .as_deref()
-                .and_then(|holder| serde_json::from_str(holder).ok())
-                .unwrap_or_default();
-            let declared = holder["kind"] == "declared-agent";
-            tx.execute(
-                "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
-                 VALUES (?,?,'let the lease run out',?,'system',?,?)",
-                params![
-                    thread,
-                    owner.unwrap_or(0),
-                    holder["email"].as_str(),
-                    holder["name"].as_str().filter(|_| declared),
-                    holder["model"].as_str().filter(|_| declared),
-                ],
-            )?;
-            let message = tx.last_insert_rowid();
-            if let Some(chat_id) = holder["chat_id"].as_str() {
-                tx.execute(
-                    "INSERT INTO message_agents(message_id,chat_id,name) VALUES (?,?,?)",
-                    params![message, chat_id, holder["name"].as_str()],
-                )?;
-            }
-            tx.execute("UPDATE threads SET lapse_told=1 WHERE id=?", [thread])?;
-            if self.publish_events {
-                let status: Option<String> =
-                    tx.query_row("SELECT status FROM overview WHERE id=?", [thread], |row| {
-                        row.get(0)
-                    })?;
-                if let Some(status) = status {
-                    // No origin: the agent that lost the lease should hear of it too.
-                    queue_event(
-                        &tx,
-                        TASK_CHANGED,
-                        *thread,
-                        json!({"status":status,"message_id":message}),
-                        None,
-                    )?;
-                }
-            }
-        }
-        if !lapsed.is_empty() {
+        let lapsed = note_lapses(&tx, self.publish_events, None)?;
+        if lapsed > 0 {
             tx.execute("UPDATE board_state SET revision=revision+1", [])?;
         }
         tx.commit()?;
-        if !lapsed.is_empty() {
+        if lapsed > 0 {
             self.pending.notify_one();
         }
-        Ok(lapsed.len())
+        Ok(lapsed)
     }
 
     fn channel_name(&self, id: i64) -> rusqlite::Result<Option<String>> {
@@ -245,6 +190,68 @@ impl BoardStore {
             })
             .optional()
     }
+}
+
+/// Notes each lease that ran out and was not yet noted, in `only` or in every
+/// thread, and returns how many it found.
+fn note_lapses(tx: &Transaction<'_>, publish: bool, only: Option<i64>) -> Result<usize, Error> {
+    let lapsed = tx
+        .prepare(
+            "SELECT t.id,t.owner,t.holder FROM threads t JOIN overview o ON o.id=t.id
+             WHERE t.kind='task' AND t.done=0 AND t.expires>0 AND t.expires<=unixepoch()
+             AND t.lapse_told=0 AND NOT o.held AND (?1 IS NULL OR t.id=?1) ORDER BY t.id",
+        )?
+        .query_map([only], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i32>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (thread, owner, holder) in &lapsed {
+        let holder: Value = holder
+            .as_deref()
+            .and_then(|holder| serde_json::from_str(holder).ok())
+            .unwrap_or_default();
+        let declared = holder["kind"] == "declared-agent";
+        tx.execute(
+            "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
+             VALUES (?,?,'let the lease run out',?,'system',?,?)",
+            params![
+                thread,
+                owner.unwrap_or(0),
+                holder["email"].as_str(),
+                holder["name"].as_str().filter(|_| declared),
+                holder["model"].as_str().filter(|_| declared),
+            ],
+        )?;
+        let message = tx.last_insert_rowid();
+        if let Some(chat_id) = holder["chat_id"].as_str() {
+            tx.execute(
+                "INSERT INTO message_agents(message_id,chat_id,name) VALUES (?,?,?)",
+                params![message, chat_id, holder["name"].as_str()],
+            )?;
+        }
+        tx.execute("UPDATE threads SET lapse_told=1 WHERE id=?", [thread])?;
+        if publish {
+            let status: Option<String> =
+                tx.query_row("SELECT status FROM overview WHERE id=?", [thread], |row| {
+                    row.get(0)
+                })?;
+            if let Some(status) = status {
+                // No origin: the agent that lost the lease should hear of it too.
+                queue_event(
+                    tx,
+                    TASK_CHANGED,
+                    *thread,
+                    json!({"status":status,"message_id":message}),
+                    None,
+                )?;
+            }
+        }
+    }
+    Ok(lapsed.len())
 }
 
 /// Looks for lapsed leases every 15 seconds, a quarter of the shortest lease.
@@ -781,12 +788,26 @@ impl Session<'_, '_> {
 
     /// Reports the status a task has now, after a change that may have moved it.
     fn task_changed(&self, thread: i64, message: Option<i64>) -> Result<(), Error> {
+        self.task_moved(thread, None, message)
+    }
+
+    /// Reports the status a task has now, unless it is still `before`. A
+    /// question on a finished task, or one of two answers, moves nothing.
+    fn task_moved(
+        &self,
+        thread: i64,
+        before: Option<&str>,
+        message: Option<i64>,
+    ) -> Result<(), Error> {
         if !self.publish {
             return Ok(());
         }
         let Some(status) = self.status(thread)? else {
             return Ok(());
         };
+        if before == Some(status.as_str()) {
+            return Ok(());
+        }
         let mut attributes = json!({"status":status});
         if let Some(message) = message {
             attributes["message_id"] = json!(message);
@@ -1240,6 +1261,11 @@ fn run(
         "ask_decision" => {
             let id = thread()?;
             board.status(id)?;
+            // A lease that already ran out is over, even if the 15-second
+            // look has not said so yet. Saying so now keeps the wait that
+            // starts here from holding it for its old holder.
+            note_lapses(&tx, board.publish, Some(id))?;
+            let before = board.status(id)?;
             let question = field(args, "question")?;
             let options = args["options"]
                 .as_array()
@@ -1296,7 +1322,7 @@ fn run(
                 id,
                 json!({"decision_id":decision,"message_id":message}),
             )?;
-            board.task_changed(id, Some(message))?;
+            board.task_moved(id, before.as_deref(), Some(message))?;
             json!({"decision_id":decision,"id":id})
         }
         "answer_decision" => {
@@ -1331,6 +1357,7 @@ fn run(
             if !options.iter().any(|option| option == choice) {
                 return Err(format!("Choose one of: {}", options.join(" | ")).into());
             }
+            let before = board.status(id)?;
             let message = board.post(
                 id,
                 &note.map_or(format!("Decided: {choice}"), |note| {
@@ -1357,7 +1384,7 @@ fn run(
                 id,
                 json!({"decision_id":decision,"message_id":message}),
             )?;
-            board.task_changed(id, Some(message))?;
+            board.task_moved(id, before.as_deref(), Some(message))?;
             json!({"decision_id":decision,"id":id,"choice":choice})
         }
         "list_decisions" => {
@@ -2131,6 +2158,132 @@ mod tests {
             refusal(by_worker("renew_task", json!({"id":id}))),
             "Active lease required"
         );
+
+        // Nor one that ran out a moment ago, before the 15-second look said
+        // so: the question says so itself, and the wait holds nothing.
+        by_worker("claim_task", json!({"id":id,"lease_seconds":60})).unwrap();
+        run_out();
+        let moment_late = ask();
+        let unheld = task();
+        assert_eq!(unheld["status"], "needs-decision");
+        assert!(unheld.get("holder").is_none() && unheld["owner"].is_null());
+        let bodies: Vec<String> = store
+            .call(&me, "read_thread", &json!({"id":id}), None)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(2)
+            .map(|message| message["body"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(bodies, ["Roll out now?", "let the lease run out"]);
+        assert_eq!(store.note_lapsed_leases().unwrap(), 0);
+        assert_eq!(
+            refusal(by_worker("renew_task", json!({"id":id}))),
+            "Active lease required"
+        );
+        answer(&moment_late);
+        assert_eq!(task()["status"], "ready");
+    }
+
+    #[test]
+    fn a_task_event_is_sent_only_when_the_status_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.sqlite");
+        let store = BoardStore::open(path.clone(), true).unwrap();
+        let (me, other) = (person(1), person(2));
+        let worker = chat("7", "Worker");
+        let by_worker = |name: &str, args: Value| store.call(&me, name, &args, Some(&worker));
+        let db = Connection::open(&path).unwrap();
+        // The statuses announced since the last look.
+        let announced = || {
+            let statuses: Vec<String> = db
+                .prepare(
+                    "SELECT json_extract(attributes,'$.status') FROM pending_events
+                     WHERE type='task.changed.v1' ORDER BY rowid",
+                )
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            db.execute("DELETE FROM pending_events", []).unwrap();
+            statuses
+        };
+        let ask = |question: &str| {
+            by_worker(
+                "ask_decision",
+                json!({"id":1,"question":question,"options":["Yes","No"]}),
+            )
+            .unwrap()["decision_id"]
+                .clone()
+        };
+        let answer = |decision: &Value| {
+            store
+                .call(
+                    &other,
+                    "answer_decision",
+                    &json!({"decision_id":decision,"choice":"Yes"}),
+                    None,
+                )
+                .unwrap()
+        };
+        store
+            .call(
+                &me,
+                "create_thread",
+                &json!({"channel":"ops","title":"Ship","body":"Ship it"}),
+                None,
+            )
+            .unwrap();
+        by_worker("claim_task", json!({"id":1})).unwrap();
+        assert_eq!(announced(), ["ready", "claimed"]);
+
+        // The first question moves the task and the last answer moves it
+        // back; a second question and the first answer move nothing.
+        let (first, second) = (ask("Roll out now?"), ask("And to everyone?"));
+        assert_eq!(announced(), ["needs-decision"]);
+        answer(&first);
+        assert_eq!(announced(), Vec::<String>::new());
+        answer(&second);
+        assert_eq!(announced(), ["claimed"]);
+
+        // A finished task stays finished through a question and its answer.
+        by_worker("complete_task", json!({"id":1,"body":"Shipped"})).unwrap();
+        assert_eq!(announced(), ["done"]);
+        let after = ask("Was that right?");
+        answer(&after);
+        assert_eq!(announced(), Vec::<String>::new());
+        let decisions: i64 = db
+            .query_row(
+                "SELECT count(*) FROM decisions WHERE choice='Yes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(decisions, 3);
+
+        // A lease that ran out is announced by the question that finds it,
+        // to everyone: the agent that lost it has no other way to hear.
+        store
+            .call(&me, "reopen_task", &json!({"id":1,"body":"Not yet"}), None)
+            .unwrap();
+        by_worker("claim_task", json!({"id":1,"lease_seconds":60})).unwrap();
+        announced();
+        db.execute("UPDATE threads SET expires=unixepoch()-1", [])
+            .unwrap();
+        ask("Try again?");
+        let lapse: (String, Option<String>) = db
+            .query_row(
+                "SELECT json_extract(attributes,'$.status'),origin_chat_id FROM pending_events
+                 WHERE type='task.changed.v1' ORDER BY rowid LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(lapse, ("ready".to_owned(), None));
+        assert_eq!(announced(), ["ready", "needs-decision"]);
     }
 
     #[test]

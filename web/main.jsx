@@ -300,9 +300,10 @@ function Decisions({ decisions, settled, open, changed }) {
         </div>
         <div className="mt-1 text-sm font-medium"><Body text={decision.question} /></div>
         <Decision decision={decision} changed={changed} />
-        {decision.choice && <p className="mt-2 text-xs text-muted-foreground">
-          Decided by {authorName(decision.answered_by)}{decision.answered_via === 'temps-chat-agent' ? ' through Temps Chat' : ''}
-          {decision.note ? ' — ' + decision.note : ''}</p>}
+        {decision.choice && <p className="mt-2 flex flex-wrap items-baseline gap-x-1.5 text-xs text-muted-foreground">
+          <span>Decided by</span><Author sender={decision.answered_by} />
+          {decision.answered_via === 'temps-chat-agent' && <span>through Temps Chat</span>}
+          {decision.note && <span className="break-words">— {decision.note}</span>}</p>}
         <Button variant="ghost" size="sm" className="-ml-2 mt-1 h-7 text-xs text-muted-foreground" onClick={() => open(decision.thread_id)}>
           <MessageCircle /><span className="truncate">{plain(decision.title)}</span><ChevronRight /></Button>
       </li>
@@ -422,7 +423,9 @@ function Board() {
     const timer = setInterval(async () => {
       if (document.hidden) return
       setNow(Date.now())
-      try { if ((await call('catch_up')).revision === seen.current) return } catch { /* refresh reports it */ }
+      // An unchanged revision also says the board answers again, so a
+      // failure reported by an earlier look no longer stands.
+      try { if ((await call('catch_up')).revision === seen.current) return setError('') } catch { /* refresh reports it */ }
       refresh()
     }, 5000)
     return () => clearInterval(timer)
