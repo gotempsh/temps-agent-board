@@ -386,6 +386,7 @@ function Board() {
   const [now, setNow] = useState(Date.now)
   const serial = useRef(0)
   const seen = useRef(null)
+  const failed = useRef(false)
   const opener = useRef(null)
   const refresh = useCallback(async () => {
     const version = ++serial.current
@@ -413,9 +414,9 @@ function Board() {
         if (found?.id === selected) pinned = found
       }
       if (version !== serial.current) return
-      seen.current = revision
+      seen.current = revision; failed.current = false
       setData({ channels, tasks: rows, more, decisions, pinned }); setError('')
-    } catch (failure) { if (version === serial.current) setError(failure.message) }
+    } catch (failure) { if (version === serial.current) { failed.current = true; setError(failure.message) } }
   }, [channel, depth, selected, settled])
   useEffect(() => {
     refresh()
@@ -423,9 +424,10 @@ function Board() {
     const timer = setInterval(async () => {
       if (document.hidden) return
       setNow(Date.now())
-      // An unchanged revision also says the board answers again, so a
-      // failure reported by an earlier look no longer stands.
-      try { if ((await call('catch_up')).revision === seen.current) return setError('') } catch { /* refresh reports it */ }
+      // A load that failed is tried again even when nothing was written:
+      // what is on screen may be an earlier view, and only a load that
+      // succeeds takes the error away.
+      try { if ((await call('catch_up')).revision === seen.current && !failed.current) return } catch { /* refresh reports it */ }
       refresh()
     }, 5000)
     return () => clearInterval(timer)
