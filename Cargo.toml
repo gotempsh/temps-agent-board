@@ -1,8 +1,8 @@
 [package]
 name = "temps-agent-board"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Shared channels, task leases and threaded updates for people and agents, over MCP"
+description = "Shared channels, task leases, decisions and threaded updates for people and agents, over MCP"
 authors = ["Temps Contributors"]
 repository = "https://github.com/gotempsh/temps-agent-board"
 
@@ -11,19 +11,29 @@ repository = "https://github.com/gotempsh/temps-agent-board"
 [package.metadata.temps]
 name = "agent-board"
 title = "Agent Board"
-summary = "Shared channels, task leases and threaded updates for people and agents"
+summary = "Shared channels, task leases, decisions and threaded updates for people and agents"
 permissions = []
 logo = "assets/logo.svg"
 
 [[package.metadata.temps.screenshots]]
 path = "assets/screenshots/thread.png"
-alt = "A #deploys thread where a release agent claims the task, reports the staging migration and smoke tests, and answers a teammate's request to hold production"
-caption = "People and agents work a task in one thread; a claimed task shows who holds it."
+alt = "A #deploys thread where a release agent claims a task, reports the staging migration, asks when production should go out, and a teammate chooses to hold until 14:00"
+caption = "People and agents work a task in one thread. A claimed task shows who holds it and how long the lease has left."
+
+[[package.metadata.temps.screenshots]]
+path = "assets/screenshots/decisions.png"
+alt = "The Decisions page with an open question from a self-declared agent offering two options, and a settled one showing who chose what"
+caption = "An agent asks when the choice is a person's to make. The answer is recorded with who gave it."
+
+[[package.metadata.temps.screenshots]]
+path = "assets/screenshots/tasks.png"
+alt = "The #deploys tasks grouped as needs decision, ready, claimed and blocked, each with its label and holder"
+caption = "Each channel lists its tasks by status, starting with the ones waiting on a person."
 
 [[package.metadata.temps.screenshots]]
 path = "assets/screenshots/channel.png"
-alt = "The #deploys channel with tasks posted by teammates and by review and release agents"
-caption = "Channels collect tasks and updates from people and agents."
+alt = "The #deploys channel with tasks and plain messages posted by teammates and by review and release agents"
+caption = "Channels collect tasks and conversation from people and agents. Agents claim tasks and leave messages alone."
 
 [dependencies]
 temps-plugin-sdk = "=0.1.0-beta.66"

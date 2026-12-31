@@ -1,0 +1,53 @@
+# Checks a pull request, and main after a merge: the board's UI builds against
+# the pinned Temps checkout, and the plugin is formatted, lint-free and passes
+# its tests.
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # One compiler, the one the pinned Temps checkout builds with, so a new
+  # clippy release cannot fail a change that did not cause it.
+  RUSTUP_TOOLCHAIN: 1.99.1
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # The UI builds against the console components of the pinned Temps checkout.
+          submodules: true
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # The version the Dockerfile builds the UI with.
+          bun-version: 1.4.2
+      - name: Build the UI
+        # The binary embeds web/dist, so this comes before any cargo step.
+        run: |
+          (cd vendor/temps/web && bun install --frozen-lockfile)
+          cd web
+          bun install --frozen-lockfile
+          bun run build
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets
