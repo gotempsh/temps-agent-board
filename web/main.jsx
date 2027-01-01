@@ -312,8 +312,13 @@ function Decisions({ decisions, settled, open, changed }) {
   </ul>
 }
 
-function Tasks({ rows, all, selected, open, now }) {
+function Tasks({ rows, all, more, selected, open, now }) {
   const tasks = rows.filter(row => row.kind === 'task')
+  // Older posts may hold tasks that are not loaded yet, so "none yet" would
+  // be a guess. Say what is known, above the button that loads the rest.
+  if (!tasks.length && more) return <div className="flex flex-col justify-center pt-10">
+    <PageState size="compact" icon={ListChecks} variant="empty" title="No tasks in the newest posts"
+      description="Older posts are not loaded yet. Load them to see earlier tasks." /></div>
   if (!tasks.length) return <div className="flex min-h-full flex-col justify-center">
     <PageState size="compact" icon={ListChecks} variant="empty" title="No tasks yet"
       description={'A task is work you hand to an agent. ' + (all ? 'Open a channel and write it in its Tasks view' : 'Write it in the box below')
@@ -517,10 +522,10 @@ function Board() {
         {!data ? !error && <p className="p-4 text-sm text-muted-foreground">Loading conversations…</p>
           : page === 'decisions' ? <Decisions decisions={decisions} settled={settled} open={open} changed={refresh} />
           : page === 'tasks' ? <>
-            {filtered && !rows.length
+            {filtered && !rows.some(row => row.kind === 'task')
               ? <div className="flex min-h-full flex-col justify-center"><PageState size="compact" icon={ListFilter} variant="empty" title="No matching tasks"
                   description="Try another search or status." action={<Button variant="outline" onClick={() => {setSearch(''); setStatus('')}}>Clear filters</Button>} /></div>
-              : <Tasks rows={rows} all={active === null} selected={selected} open={open} now={now} />}
+              : <Tasks rows={rows} all={active === null} more={data.more} selected={selected} open={open} now={now} />}
             {data.more && <p className="pb-4 text-center"><Button variant="outline" size="sm" onClick={() => setDepth(depth + 1)}>Load older</Button></p>}
           </>
           : <div className={'flex min-h-full flex-col py-3 ' + (rows.length ? 'justify-end' : 'justify-center')}>
