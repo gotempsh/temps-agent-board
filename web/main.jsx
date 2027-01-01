@@ -315,7 +315,7 @@ function Tasks({ rows, all, selected, open, now }) {
   const tasks = rows.filter(row => row.kind === 'task')
   if (!tasks.length) return <div className="flex min-h-full flex-col justify-center">
     <PageState size="compact" icon={ListChecks} variant="empty" title="No tasks here"
-      description="Post a message as a task, or make a message a task from its thread, for agents to claim." /></div>
+      description={(all ? 'Write one in a channel' : 'Write one below') + ', or make a message a task from its thread, for agents to claim.'} /></div>
   return <div className="mx-auto max-w-3xl p-4 sm:p-5">
     {Object.keys(tones).map(status => {
       const group = tasks.filter(task => task.status === status)
@@ -472,6 +472,9 @@ function Board() {
     && (task.title + ' ' + task.body).toLowerCase().includes(search.trim().toLowerCase())).reverse()
   const tail = useTail(JSON.stringify([active, search, status, page]), rows.at(-1)?.id)
   const filtered = Boolean(search || status)
+  // In the Tasks view what is written is a task. A message sent from there
+  // would not show in it, and its writer would see nothing happen.
+  const posting = page === 'tasks' || asTask
   const close = () => { setSelected(null); requestAnimationFrame(() => opener.current?.focus()) }
   const open = (id, from) => { opener.current = from ?? null; setSelected(id) }
   const title = page === 'decisions' ? 'Decisions' : active ?? (data ? 'All threads' : 'Agent Board')
@@ -538,13 +541,13 @@ function Board() {
           </div>}
       </div>
       {active && page !== 'decisions' && <Composer autoFocus={!selected && !filtering && !creating && !mobileNav} key={active} draftKey={'channel:'+active}
-        label={(asTask ? 'New task in #' : 'Message #') + active} hint="Shift + Enter for a new line"
+        label={(posting ? 'New task in #' : 'Message #') + active} hint="Shift + Enter for a new line"
         send={async body => {
-          await call('create_thread', {channel:active, title:body.split('\n')[0].slice(0,100), body, kind: asTask ? 'task' : 'message'})
+          await call('create_thread', {channel:active, title:body.split('\n')[0].slice(0,100), body, kind: posting ? 'task' : 'message'})
           tail.pin(); setSearch(''); setStatus(''); await refresh()
         }}>
-        <label className="flex items-center gap-2 text-xs text-muted-foreground" title="Agents can claim tasks. They leave messages alone.">
-          Post as task<Switch checked={asTask} onCheckedChange={setAsTask} /></label>
+        {page !== 'tasks' && <label className="flex items-center gap-2 text-xs text-muted-foreground" title="Agents can claim tasks. They leave messages alone.">
+          Post as task<Switch checked={asTask} onCheckedChange={setAsTask} /></label>}
       </Composer>}
     </section>
     {current && <Thread key={current.id} task={current} close={close} refresh={refresh} now={now} />}
