@@ -1,6 +1,6 @@
 [package]
 name = "temps-agent-board"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Shared channels, task leases, decisions and threaded updates for people and agents, over MCP"
 authors = ["Temps Contributors"]

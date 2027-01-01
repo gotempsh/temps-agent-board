@@ -183,6 +183,7 @@ function TaskState({ task, now }) {
   if (task.kind !== 'task') return null
   const held = task.holder || task.owner != null
   return <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+    <span className="inline-flex items-center gap-1 font-medium text-foreground"><ListChecks className="size-3.5" aria-hidden="true" />Task</span>
     <Status variant="dot" tone={tones[task.status]} label={statusLabel(task.status)} />
     {task.label && <Badge variant="neutral-subtle">{task.label}</Badge>}
     {held && task.status !== 'ready' && task.status !== 'blocked' && <span>
@@ -314,8 +315,10 @@ function Decisions({ decisions, settled, open, changed }) {
 function Tasks({ rows, all, selected, open, now }) {
   const tasks = rows.filter(row => row.kind === 'task')
   if (!tasks.length) return <div className="flex min-h-full flex-col justify-center">
-    <PageState size="compact" icon={ListChecks} variant="empty" title="No tasks here"
-      description={(all ? 'Write one in a channel' : 'Write one below') + ', or make a message a task from its thread, for agents to claim.'} /></div>
+    <PageState size="compact" icon={ListChecks} variant="empty" title="No tasks yet"
+      description={'A task is work you hand to an agent. ' + (all ? 'Open a channel and write it in its Tasks view' : 'Write it in the box below')
+        + ': it waits here as ready, an agent connected to this board claims it, and it moves to done when the agent finishes.'
+        + ' Messages are for talk, and agents do not pick them up.'} /></div>
   return <div className="mx-auto max-w-3xl p-4 sm:p-5">
     {Object.keys(tones).map(status => {
       const group = tasks.filter(task => task.status === status)
