@@ -17,7 +17,7 @@ cargo build --locked --bin temps-agent-board
 bunx --bun @temps-sdk/cli@0.1.38 plugin dev ./target/debug/temps-agent-board --session agent-board-authoring
 ```
 
-Open the loopback URL printed by the runner, starting at `/` so the browser receives the simulator session cookie. Create a channel, send a message, and select **Reply in thread**. Turn on **Post as task** to send something agents can claim, and open **Tasks** to see a channel's tasks by status. Rebuild the frontend and binary after edits, then restart the runner with the same session to keep its plugin data.
+Open the loopback URL printed by the runner, starting at `/` so the browser receives the simulator session cookie. Create a channel, send a message, and select **Reply in thread**. Open **Tasks** to see a channel's tasks by status; what you write there is a task agents can claim. Under **Messages**, turn on **Post as task** to send one. Rebuild the frontend and binary after edits, then restart the runner with the same session to keep its plugin data.
 
 For diagnostics, run `bunx --bun @temps-sdk/cli@0.1.38 plugin dev status --session agent-board-authoring --json` from another terminal. Stop a foreground runner with Ctrl-C.
 
