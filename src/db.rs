@@ -84,6 +84,22 @@ impl Database {
     /// Connects, brings the schema up to date and, for a board that is new
     /// here, copies the one an earlier version kept at `sqlite`.
     pub async fn open(url: &str, schema: &str, sqlite: Option<PathBuf>) -> Result<Self, Error> {
+        let database = Self::at(url, schema)?;
+        database.migrate(sqlite, true).await.map_err(explained)?;
+        Ok(database)
+    }
+
+    /// Does all that `open` does and then takes it back, so what would stop
+    /// the board is known while the version before it still runs. That version
+    /// is still written to as well: what it holds is copied only by `open`.
+    pub async fn rehearse(url: &str, schema: &str, sqlite: Option<PathBuf>) -> Result<(), Error> {
+        Self::at(url, schema)?
+            .migrate(sqlite, false)
+            .await
+            .map_err(explained)
+    }
+
+    fn at(url: &str, schema: &str) -> Result<Self, Error> {
         let mut config: Config = url
             .parse()
             .map_err(|error| format!("{URL_VARIABLE} is not a PostgreSQL address: {error}"))?;
@@ -92,14 +108,12 @@ impl Database {
         }
         config.application_name("agent-board");
         config.keepalives_idle(Duration::from_secs(30));
-        let database = Self {
+        Ok(Self {
             config,
             schema: schema.to_owned(),
             idle: Arc::default(),
             permits: Arc::new(Semaphore::new(CONNECTIONS)),
-        };
-        database.migrate(sqlite).await.map_err(explained)?;
-        Ok(database)
+        })
     }
 
     pub async fn connection(&self) -> Result<Connection, Error> {
@@ -170,7 +184,7 @@ impl Database {
             .await?)
     }
 
-    async fn migrate(&self, sqlite: Option<PathBuf>) -> Result<(), Error> {
+    async fn migrate(&self, sqlite: Option<PathBuf>, keep: bool) -> Result<(), Error> {
         let mut connection = self.connection().await?;
         let tx = connection.transaction().await?;
         // Another container may be copying a board: it is waited for. Nothing
@@ -205,6 +219,7 @@ impl Database {
             )
             .await?;
         }
+        let mut copied = None;
         if version == 0 {
             let sqlite = sqlite.filter(|path| path.exists());
             match &sqlite {
@@ -217,11 +232,11 @@ impl Database {
                             path.display()
                         )
                     })?;
-                    eprintln!(
+                    copied = Some(format!(
                         "Copied the board in {} to PostgreSQL: {threads} threads, {messages} \
                          messages. The file is left as it was and is not used any more.",
                         path.display()
-                    );
+                    ));
                 }
                 None => {
                     tx.execute("INSERT INTO channels(name) VALUES ('general')", &[])
@@ -229,7 +244,14 @@ impl Database {
                 }
             }
         }
+        if !keep {
+            tx.rollback().await?;
+            return Ok(());
+        }
         tx.commit().await?;
+        if let Some(copied) = copied {
+            eprintln!("{copied}");
+        }
         Ok(())
     }
 }
@@ -635,6 +657,44 @@ mod tests {
         let channels = rows(&store.database, "SELECT name FROM channels");
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].get::<_, &str>(0), "general");
+    }
+
+    /// The version before runs until the new one has shown that it can start,
+    /// and may run on if that deployment is given up.
+    #[test]
+    fn a_rehearsal_keeps_nothing_so_what_is_written_after_it_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.sqlite");
+        let old = board_0_2(&path);
+        let schema = Schema::new();
+        let rehearse = |file: &Path| {
+            wait(Database::rehearse(
+                &test_url(),
+                &schema.0,
+                Some(file.to_path_buf()),
+            ))
+        };
+        rehearse(&path).unwrap();
+        old.execute_batch("INSERT INTO messages(id,thread,actor,body) VALUES (33,9,1,'later')")
+            .unwrap();
+
+        let broken = dir.path().join("broken.sqlite");
+        std::fs::write(&broken, "this was never a database, and it is long enough").unwrap();
+        let told = refusal(rehearse(&broken));
+        assert!(told.contains("not a database"), "{told}");
+
+        let store = wait(BoardStore::open(
+            &test_url(),
+            &schema.0,
+            Some(path.clone()),
+            true,
+        ))
+        .unwrap();
+        let last = &rows(&store.database, "SELECT max(id) FROM messages")[0];
+        assert_eq!(last.get::<_, i64>(0), 33);
+        // Each later start rehearses too, and finds the board as it is.
+        rehearse(&path).unwrap();
+        assert_eq!(rows(&store.database, "SELECT 1 FROM messages").len(), 4);
     }
 
     #[test]

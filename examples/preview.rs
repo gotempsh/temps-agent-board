@@ -10,6 +10,8 @@ use temps_plugin_sdk::prelude::{AuthenticatedCaller, PluginRole};
 
 #[path = "../src/board.rs"]
 mod board;
+// The preview has no version before it to rehearse for.
+#[allow(dead_code)]
 #[path = "../src/db.rs"]
 mod db;
 #[cfg(test)]

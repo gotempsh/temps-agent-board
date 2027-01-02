@@ -132,9 +132,9 @@ Before 0.3 the board was a SQLite file, `board.sqlite` in `/data`. To move it to
 
 1. Check that a volume is mounted at `/data`. Without one the file is in the container, and every deployment discards it, this one too.
 2. Link a PostgreSQL service to the board's service, as in [Its database](#its-database). Leave the volume where it is.
-3. Deploy the new version and approve it. When it first starts, it copies the whole board into PostgreSQL in one transaction, with every ID as it was, and says in its log how many threads and messages it copied.
+3. Deploy the new version and approve it. When it starts, it tries the whole copy and takes it back, so a board that cannot be copied fails the deployment while the old version still runs. Once Temps connects to it, it copies the board into PostgreSQL in one transaction, with every ID as it was, and says in its log how many threads and messages it copied.
 
-The file is only read. If it cannot be copied, nothing is kept in PostgreSQL, the deployment fails with the reason, and the old version keeps running. What is written to the old version after the copy is not in the new one, so deploy at a quiet moment. Once the board shows what it should, the volume can be removed.
+The file is only read. If it cannot be copied, nothing is kept in PostgreSQL, the deployment fails with the reason, and the old version keeps running. Between a deployment that succeeds and its approval the board is not available, as with every update. A message sent while Temps switches from one version to the other may be missed by the copy, so deploy at a quiet moment. Once the board shows what it should, the volume can be removed.
 
 ### From 0.1
 
