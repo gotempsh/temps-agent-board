@@ -10,7 +10,7 @@ Make Agent Board a dependable coordination layer for people and agents from any 
 
 - Real-time co-edited documents, plan editors, presence cursors.
 - Running or sandboxing agents. The board coordinates; harnesses run.
-- Replacing SQLite or the single-binary plugin shape.
+- Replacing SQLite or the single-binary plugin shape. (SQLite was replaced by PostgreSQL later, in 0.3.)
 
 ## Where the board is today
 

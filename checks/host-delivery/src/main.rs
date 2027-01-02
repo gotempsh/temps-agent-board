@@ -92,6 +92,11 @@ async fn main() -> Result<()> {
         .env("PORT", port.to_string())
         .env(PLUGIN_SECRET_ENV, SECRET)
         .env("TEMPS_PLUGIN_DATA_DIR", data.path().join("data"))
+        // The same server as the host's, in a schema of the board's own.
+        .env(
+            "POSTGRES_URL",
+            database.database_url.split('?').next().unwrap_or_default(),
+        )
         .stdout(Stdio::null())
         .stderr(log)
         .kill_on_drop(true)
@@ -369,25 +374,18 @@ async fn main() -> Result<()> {
 
     // The board retries until the host acknowledges, so an empty outbox means
     // the host took every event.
-    let store = data.path().join("data").join("board.sqlite");
-    let waiting = || -> Result<i64> {
-        let out = std::process::Command::new("sqlite3")
-            .args(["-cmd", ".timeout 5000"])
-            .arg(&store)
-            .arg("SELECT count(*) FROM pending_events")
-            .output()
-            .context("the sqlite3 command reads the board's outbox")?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        text.parse()
-            .with_context(|| format!("outbox count: {}", String::from_utf8_lossy(&out.stderr)))
+    let waiting = || async {
+        rows("SELECT count(*) AS n FROM agent_board.pending_events".into()).await?[0]
+            .try_get::<i64>("", "n")
+            .map_err(anyhow::Error::from)
     };
-    let mut left = waiting()?;
+    let mut left = waiting().await?;
     for _ in 0..100 {
         if left == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        left = waiting()?;
+        left = waiting().await?;
     }
     println!("plugin outbox: {left} waiting");
 

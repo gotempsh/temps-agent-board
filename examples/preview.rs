@@ -6,11 +6,15 @@ use axum::{
     routing::{get, post},
     Extension, Router,
 };
-use std::path::PathBuf;
 use temps_plugin_sdk::prelude::{AuthenticatedCaller, PluginRole};
 
 #[path = "../src/board.rs"]
 mod board;
+#[path = "../src/db.rs"]
+mod db;
+#[cfg(test)]
+#[path = "../src/testing.rs"]
+mod testing;
 
 const ADDRESS: &str = "127.0.0.1:18763";
 
@@ -31,18 +35,17 @@ async fn loopback_only(request: Request, next: Next) -> Response {
 
 #[tokio::main]
 async fn main() -> Result<(), board::Error> {
-    let path = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("expected test database path")?,
-    );
+    // `cargo run --example preview [schema]`: a board of its own for each name.
+    let url = db::url(std::env::var(db::URL_VARIABLE).ok())?;
+    let schema = std::env::args().nth(1);
     let caller = AuthenticatedCaller::without_platform_delegation(
         1,
         "preview@localhost",
         PluginRole::User,
         ["projects:read", "projects:write"],
     );
-    let store = board::BoardStore::open(path, false)?;
+    let store =
+        board::BoardStore::open(&url, schema.as_deref().unwrap_or(db::SCHEMA), None, false).await?;
     board::watch_leases(store.clone());
     let app = Router::new()
         .route(

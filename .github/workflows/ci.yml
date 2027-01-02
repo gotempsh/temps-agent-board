@@ -19,6 +19,21 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      # The board keeps its data in PostgreSQL. The password opens only this
+      # job's own container.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: board
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      AGENT_BOARD_TEST_DATABASE_URL: postgres://postgres:board@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

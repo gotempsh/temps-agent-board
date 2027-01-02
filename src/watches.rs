@@ -2,10 +2,9 @@ use crate::board::{
     BoardStore, Error, DECISION_ANSWERED, DECISION_REQUESTED, MENTION_CREATED, MESSAGE_CREATED,
     TASK_CHANGED,
 };
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::Database;
 use serde_json::{json, Value};
 use std::future::Future;
-use std::path::Path;
 use std::time::Duration;
 use temps_plugin_sdk::prelude::temps_core::external_plugin::watch::PublishedEvent;
 
@@ -73,38 +72,34 @@ pub struct PendingEvent {
     pub origin_chat_id: Option<String>,
 }
 
-fn next_event(path: &Path) -> Result<Option<PendingEvent>, Error> {
-    let db = Connection::open(path)?;
-    let event = db
-        .query_row(
+async fn next_event(database: &Database) -> Result<Option<PendingEvent>, Error> {
+    let row = database
+        .connection()
+        .await?
+        .query_opt(
             "SELECT type,event_id,occurred_at_ms,attributes,origin_chat_id
              FROM pending_events ORDER BY seq LIMIT 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            },
+            &[],
         )
-        .optional()?;
-    let Some((source, event_id, occurred_at_ms, attributes, origin_chat_id)) = event else {
-        return Ok(None);
-    };
-    Ok(Some(PendingEvent {
-        source,
-        event_id,
-        occurred_at_ms,
-        attributes: serde_json::from_str(&attributes)?,
-        origin_chat_id,
-    }))
+        .await?;
+    row.map(|row| {
+        Ok(PendingEvent {
+            source: row.get(0),
+            event_id: row.get(1),
+            occurred_at_ms: row.get(2),
+            attributes: serde_json::from_str(row.get(3))?,
+            origin_chat_id: row.get(4),
+        })
+    })
+    .transpose()
 }
 
-fn acknowledge(path: &Path, event_id: &str) -> Result<(), Error> {
-    Connection::open(path)?.execute("DELETE FROM pending_events WHERE event_id=?", [event_id])?;
+async fn acknowledge(database: &Database, event_id: &str) -> Result<(), Error> {
+    database
+        .connection()
+        .await?
+        .execute("DELETE FROM pending_events WHERE event_id=$1", &[&event_id])
+        .await?;
     Ok(())
 }
 
@@ -129,9 +124,14 @@ pub fn start(store: BoardStore, client: temps_plugin_sdk::TempsClient) {
     }));
 }
 
+/// How long the publisher goes without looking when nothing wakes it.
+const RESCAN: Duration = Duration::from_secs(30);
+
 /// One publisher per plugin process. Scan once on startup to replay pending
 /// events, then sleep until a write commits. A lost acknowledgement replays
-/// the same ID so the host can deduplicate the delivery.
+/// the same ID so the host can deduplicate the delivery. During an update two
+/// containers share the database, and the one that stops may leave an event
+/// the other was not woken for: it looks again every `RESCAN` too.
 pub async fn publish_pending<F, Fut>(store: BoardStore, mut publish: F)
 where
     F: FnMut(PendingEvent) -> Fut,
@@ -139,15 +139,13 @@ where
 {
     let mut backoff = Duration::from_secs(1);
     loop {
-        let path = store.path().to_path_buf();
         let attempt: Result<bool, Error> = async {
-            let Some(event) = tokio::task::spawn_blocking(move || next_event(&path)).await?? else {
+            let Some(event) = next_event(&store.database).await? else {
                 return Ok(false);
             };
             let id = event.event_id.clone();
             publish(event).await?;
-            let path = store.path().to_path_buf();
-            tokio::task::spawn_blocking(move || acknowledge(&path, &id)).await??;
+            acknowledge(&store.database, &id).await?;
             Ok(true)
         }
         .await;
@@ -155,10 +153,11 @@ where
             Ok(more) => {
                 backoff = Duration::from_secs(1);
                 if !more {
-                    store.pending.notified().await;
+                    let _ = tokio::time::timeout(RESCAN, store.pending.notified()).await;
                 }
             }
             Err(error) => {
+                let error = crate::db::explained(error);
                 eprintln!(
                     "Board event delivery will retry in {}s: {error}",
                     backoff.as_secs()
@@ -173,7 +172,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{AgentSender, BoardStore, EVENT_TYPES};
+    use crate::board::{AgentSender, EVENT_TYPES};
+    use crate::testing::{wait, TestBoard};
     use temps_plugin_sdk::prelude::{AuthenticatedCaller, PluginRole};
 
     fn person() -> AuthenticatedCaller {
@@ -186,13 +186,17 @@ mod tests {
     }
 
     /// Takes every queued event, oldest first, as the publisher would.
-    fn drain(path: &Path) -> Vec<PendingEvent> {
+    fn drain(board: &TestBoard) -> Vec<PendingEvent> {
         let mut events = Vec::new();
-        while let Some(event) = next_event(path).unwrap() {
-            acknowledge(path, &event.event_id).unwrap();
+        while let Some(event) = next(board) {
+            wait(acknowledge(&board.store.database, &event.event_id)).unwrap();
             events.push(event);
         }
         events
+    }
+
+    fn next(board: &TestBoard) -> Option<PendingEvent> {
+        wait(next_event(&board.store.database)).unwrap()
     }
 
     #[test]
@@ -212,8 +216,8 @@ mod tests {
     #[tokio::test]
     async fn lost_ack_replays_identical_event_and_idle_worker_wakes_for_next_message() {
         use tokio::{sync::mpsc, time::timeout};
-        let temp = tempfile::tempdir().unwrap();
-        let store = BoardStore::open(temp.path().join("board.sqlite"), true).unwrap();
+        let board = TestBoard::publishing();
+        let store = &board.store;
         let caller = person();
         let (sent, mut received) = mpsc::unbounded_channel();
         let mut first = true;
@@ -237,6 +241,7 @@ mod tests {
                     &json!({"channel":channel,"title":"test","body":"private text","kind":"message"}),
                     None,
                 )
+                .await
                 .unwrap();
             let event = timeout(Duration::from_secs(5), received.recv())
                 .await
@@ -263,17 +268,17 @@ mod tests {
     }
 
     #[test]
-    fn legacy_board_migrates_without_emitting_historical_messages() {
+    fn a_board_from_before_ids_is_copied_without_emitting_historical_messages() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("board.sqlite");
-        let db = Connection::open(&path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
             "CREATE TABLE channels (name TEXT PRIMARY KEY NOT NULL);
             INSERT INTO channels VALUES ('ops');",
         )
         .unwrap();
         drop(db);
-        let store = BoardStore::open(path.clone(), true).unwrap();
+        let store = TestBoard::from_sqlite(&path).unwrap();
         let caller = person();
         let agent = AgentSender {
             chat_id: "chat-42".into(),
@@ -297,7 +302,7 @@ mod tests {
             .iter()
             .find(|row| row["name"] == "ops")
             .unwrap();
-        assert!(next_event(&path).unwrap().is_none());
+        assert!(next(&store).is_none());
         assert!(store
             .call(
                 &caller,
@@ -306,7 +311,7 @@ mod tests {
                 Some(&agent)
             )
             .is_err());
-        assert!(next_event(&path).unwrap().is_none());
+        assert!(next(&store).is_none());
         let id = store
             .call(
                 &caller,
@@ -340,7 +345,7 @@ mod tests {
                 Some(&agent),
             )
             .unwrap();
-        let first = next_event(&path).unwrap().unwrap();
+        let first = next(&store).unwrap();
         assert_eq!(first.source, MESSAGE_CREATED);
         assert_eq!(
             first.attributes,
@@ -368,11 +373,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(different_thread, json!([]));
-        drop(store);
-        let _reopened = BoardStore::open(path.clone(), true).unwrap();
-        assert_eq!(next_event(&path).unwrap().unwrap(), first);
+        store.again(Some(path));
+        assert_eq!(next(&store).unwrap(), first);
         // The claim is message 3. It moves the task, but it is not conversation.
-        let told: Vec<_> = drain(&path)
+        let told: Vec<_> = drain(&store)
             .into_iter()
             .map(|event| {
                 assert_ne!(event.event_id, "");
@@ -402,9 +406,7 @@ mod tests {
 
     #[test]
     fn a_task_tells_its_watchers_each_change_and_wakes_the_right_ones() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("board.sqlite");
-        let store = BoardStore::open(path.clone(), true).unwrap();
+        let store = TestBoard::publishing();
         let caller = person();
         let call = |name: &str, args: Value| store.call(&caller, name, &args, None).unwrap();
         let build = call(
@@ -437,7 +439,7 @@ mod tests {
         call("reopen_task", json!({"id":build,"body":"flaky"}));
 
         let declared = declarations();
-        let events = drain(&path);
+        let events = drain(&store);
         // Whatever the board queues, the host will accept under its declaration.
         for event in &events {
             let declaration = declared
@@ -501,12 +503,11 @@ mod tests {
         store
             .call(&caller, "claim_task", &json!({"id":build}), Some(&builder))
             .unwrap();
-        Connection::open(&path)
-            .unwrap()
-            .execute("UPDATE threads SET expires=unixepoch()-1 WHERE id=?", [b])
-            .unwrap();
+        store.execute(&format!(
+            "UPDATE threads SET expires=unixepoch()-1 WHERE id={b}"
+        ));
         assert_eq!(store.note_lapsed_leases().unwrap(), 1);
-        let after = drain(&path);
+        let after = drain(&store);
         let last = after.last().unwrap();
         assert_eq!(
             after[after.len() - 2].origin_chat_id.as_deref(),
@@ -536,7 +537,7 @@ mod tests {
                 Some(&builder),
             )
             .unwrap();
-        let finished = drain(&path);
+        let finished = drain(&store);
         let told: Vec<_> = finished[finished.len() - 2..]
             .iter()
             .map(|event| {

@@ -24,8 +24,20 @@ impl ExternalPlugin for Board {
     }
 
     fn router(&self, ctx: PluginContext) -> axum::Router {
-        let store = board::BoardStore::open(ctx.data_dir().join("board.sqlite"), true)
-            .expect("initialize board");
+        // The board an earlier version kept in the service's volume, if any.
+        let earlier = ctx.data_dir().join("board.sqlite");
+        let opened = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let url = db::url(std::env::var(db::URL_VARIABLE).ok())?;
+                board::BoardStore::open(&url, db::SCHEMA, Some(earlier), true).await
+            })
+        });
+        // Without its database the board stops here, so the deployment fails
+        // with the reason in its log and the version before it keeps running.
+        let store = opened.unwrap_or_else(|error| {
+            eprintln!("Agent Board cannot start: {error}");
+            std::process::exit(1);
+        });
         watches::start(store.clone(), ctx.temps().clone());
         board::watch_leases(store.clone());
         board::router_with(store, axum::routing::post(board::mcp))
@@ -37,5 +49,8 @@ impl ExternalPlugin for Board {
 }
 
 mod board;
+mod db;
+#[cfg(test)]
+mod testing;
 mod watches;
 temps_plugin_sdk::main!(Board);

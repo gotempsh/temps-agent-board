@@ -1,3 +1,4 @@
+use crate::db::{self, Database};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -5,19 +6,15 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use temps_plugin_sdk::prelude::*;
 use tokio::sync::Notify;
+use tokio_postgres::{Row, Transaction};
 
-/// The schema as 0.1.1 left it. Later changes are numbered migrations.
-const BASELINE: &str = include_str!("schema.sql");
-const MIGRATION_2: &str = include_str!("migrations/002.sql");
-const SCHEMA_VERSION: i64 = 2;
 const CATALOG: &str = include_str!("tools.json");
 
 pub(crate) const MESSAGE_CREATED: &str = "message.created.v1";
@@ -92,162 +89,130 @@ fn authorized(caller: &AuthenticatedCaller, name: &str) -> bool {
 
 #[derive(Clone)]
 pub struct BoardStore {
-    path: PathBuf,
+    pub(crate) database: Database,
     pub(crate) pending: Arc<Notify>,
     publish_events: bool,
 }
 
 impl BoardStore {
-    pub fn open(path: PathBuf, publish_events: bool) -> Result<Self, Error> {
-        let mut db = Connection::open(&path)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            return Err("This board was written by a newer Agent Board".into());
-        }
-        // Boards from before migrations were numbered carry version 0, whatever
-        // shape they are in, so this step probes for what it has to change.
-        if version < 1 {
-            let legacy: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channels') WHERE name='name')
-                 AND NOT EXISTS(SELECT 1 FROM pragma_table_info('channels') WHERE name='id')",
-                [],
-                |row| row.get(0),
-            )?;
-            if legacy {
-                tx.execute_batch(
-                    "ALTER TABLE channels RENAME TO legacy_channels;
-                    CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
-                    INSERT INTO channels(id,name) SELECT rowid,name FROM legacy_channels;
-                    DROP TABLE legacy_channels;",
-                )?;
-            }
-            tx.execute_batch(BASELINE)?;
-            let has_sender_email: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='sender_email')",
-                [],
-                |row| row.get(0),
-            )?;
-            if !has_sender_email {
-                tx.execute_batch("ALTER TABLE messages ADD COLUMN sender_email TEXT")?;
-            }
-        }
-        if version < 2 {
-            tx.execute_batch(MIGRATION_2)?;
-        }
-        tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION}"))?;
-        tx.commit()?;
+    /// Opens the board in the PostgreSQL database at `url`. A board that is
+    /// new there starts with what `sqlite` holds, when that file exists.
+    pub async fn open(
+        url: &str,
+        schema: &str,
+        sqlite: Option<PathBuf>,
+        publish_events: bool,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            path,
+            database: Database::open(url, schema, sqlite).await?,
             pending: Arc::new(Notify::new()),
             publish_events,
         })
     }
 
-    pub(crate) fn call(
+    pub(crate) async fn call(
         &self,
         caller: &AuthenticatedCaller,
         name: &str,
         args: &Value,
         sender: Option<&AgentSender>,
     ) -> Result<Value, Error> {
-        let result = run(self, caller, sender, name, args)?;
+        let result = run(self, caller, sender, name, args)
+            .await
+            .map_err(db::explained)?;
         if !is_read(name) {
             self.pending.notify_one();
         }
         Ok(result)
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Notes in its thread each lease that ran out since the last look, as a
     /// state change by whoever held it, and tells watchers where the task
     /// stands now. A lease ends by the clock, so nothing else would say so.
-    pub(crate) fn note_lapsed_leases(&self) -> Result<usize, Error> {
-        let mut database = Connection::open(self.path())?;
-        database.busy_timeout(std::time::Duration::from_secs(5))?;
-        database.execute_batch("PRAGMA foreign_keys=ON")?;
-        let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let lapsed = note_lapses(&tx, self.publish_events, None)?;
+    pub(crate) async fn note_lapsed_leases(&self) -> Result<usize, Error> {
+        let mut connection = self.database.connection().await?;
+        let tx = Database::write(&mut connection).await?;
+        let lapsed = note_lapses(&tx, self.publish_events, None).await?;
         if lapsed > 0 {
-            tx.execute("UPDATE board_state SET revision=revision+1", [])?;
+            tx.execute("UPDATE board_state SET revision=revision+1", &[])
+                .await?;
         }
-        tx.commit()?;
+        tx.commit().await?;
         if lapsed > 0 {
             self.pending.notify_one();
         }
         Ok(lapsed)
     }
 
-    fn channel_name(&self, id: i64) -> rusqlite::Result<Option<String>> {
-        Connection::open(self.path())?
-            .query_row("SELECT name FROM channels WHERE id=?", [id], |row| {
-                row.get(0)
-            })
-            .optional()
+    async fn channel_name(&self, id: i64) -> Result<Option<String>, Error> {
+        let connection = self.database.connection().await?;
+        let row = connection
+            .query_opt("SELECT name FROM channels WHERE id=$1", &[&id])
+            .await?;
+        Ok(row.map(|row| row.get(0)))
     }
 }
 
 /// Notes each lease that ran out and was not yet noted, in `only` or in every
 /// thread, and returns how many it found.
-fn note_lapses(tx: &Transaction<'_>, publish: bool, only: Option<i64>) -> Result<usize, Error> {
+async fn note_lapses(
+    tx: &Transaction<'_>,
+    publish: bool,
+    only: Option<i64>,
+) -> Result<usize, Error> {
     let lapsed = tx
-        .prepare(
+        .query(
             "SELECT t.id,t.owner,t.holder FROM threads t JOIN overview o ON o.id=t.id
-             WHERE t.kind='task' AND t.done=0 AND t.expires>0 AND t.expires<=unixepoch()
-             AND t.lapse_told=0 AND NOT o.held AND (?1 IS NULL OR t.id=?1) ORDER BY t.id",
-        )?
-        .query_map([only], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<i32>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (thread, owner, holder) in &lapsed {
-        let holder: Value = holder
-            .as_deref()
+             WHERE t.kind='task' AND NOT t.done AND t.expires>0 AND t.expires<=unixepoch()
+             AND NOT t.lapse_told AND NOT o.held AND ($1::bigint IS NULL OR t.id=$1) ORDER BY t.id",
+            &[&only],
+        )
+        .await?;
+    for row in &lapsed {
+        let (thread, owner): (i64, Option<i32>) = (row.get(0), row.get(1));
+        let holder: Value = row
+            .get::<_, Option<&str>>(2)
             .and_then(|holder| serde_json::from_str(holder).ok())
             .unwrap_or_default();
         let declared = holder["kind"] == "declared-agent";
-        tx.execute(
-            "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
-             VALUES (?,?,'let the lease run out',?,'system',?,?)",
-            params![
-                thread,
-                owner.unwrap_or(0),
-                holder["email"].as_str(),
-                holder["name"].as_str().filter(|_| declared),
-                holder["model"].as_str().filter(|_| declared),
-            ],
-        )?;
-        let message = tx.last_insert_rowid();
+        let message: i64 = tx
+            .query_one(
+                "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
+                 VALUES ($1,$2,'let the lease run out',$3,'system',$4,$5) RETURNING id",
+                &[
+                    &thread,
+                    &owner.unwrap_or(0),
+                    &holder["email"].as_str(),
+                    &holder["name"].as_str().filter(|_| declared),
+                    &holder["model"].as_str().filter(|_| declared),
+                ],
+            )
+            .await?
+            .get(0);
         if let Some(chat_id) = holder["chat_id"].as_str() {
             tx.execute(
-                "INSERT INTO message_agents(message_id,chat_id,name) VALUES (?,?,?)",
-                params![message, chat_id, holder["name"].as_str()],
-            )?;
+                "INSERT INTO message_agents(message_id,chat_id,name) VALUES ($1,$2,$3)",
+                &[&message, &chat_id, &holder["name"].as_str()],
+            )
+            .await?;
         }
-        tx.execute("UPDATE threads SET lapse_told=1 WHERE id=?", [thread])?;
+        tx.execute("UPDATE threads SET lapse_told=true WHERE id=$1", &[&thread])
+            .await?;
         if publish {
-            let status: Option<String> =
-                tx.query_row("SELECT status FROM overview WHERE id=?", [thread], |row| {
-                    row.get(0)
-                })?;
+            let status: Option<String> = tx
+                .query_one("SELECT status FROM overview WHERE id=$1", &[&thread])
+                .await?
+                .get(0);
             if let Some(status) = status {
                 // No origin: the agent that lost the lease should hear of it too.
                 queue_event(
                     tx,
                     TASK_CHANGED,
-                    *thread,
+                    thread,
                     json!({"status":status,"message_id":message}),
                     None,
-                )?;
+                )
+                .await?;
             }
         }
     }
@@ -259,11 +224,11 @@ pub fn watch_leases(store: BoardStore) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            let board = store.clone();
-            match tokio::task::spawn_blocking(move || board.note_lapsed_leases()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => eprintln!("Board could not note lapsed leases: {error}"),
-                Err(error) => eprintln!("Board lease check failed: {error}"),
+            if let Err(error) = store.note_lapsed_leases().await {
+                eprintln!(
+                    "Board could not note lapsed leases: {}",
+                    db::explained(error)
+                );
             }
         }
     });
@@ -279,16 +244,13 @@ async fn ai_call(
     if !authorized(&caller, &name) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match tokio::task::spawn_blocking(move || store.call(&caller, &name, &args, sender.as_ref()))
-        .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
+    match store.call(&caller, &name, &args, sender.as_ref()).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":error.to_string()})),
         )
             .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -392,11 +354,9 @@ async fn watch_subject_access(
     {
         return Json(json!({"allowed":false})).into_response();
     }
-    match tokio::task::spawn_blocking(move || store.channel_name(channel_id)).await {
-        Ok(Ok(Some(name))) => {
-            Json(json!({"allowed":true, "label":format!("#{name}")})).into_response()
-        }
-        Ok(Ok(None)) => Json(json!({"allowed":false})).into_response(),
+    match store.channel_name(channel_id).await {
+        Ok(Some(name)) => Json(json!({"allowed":true, "label":format!("#{name}")})).into_response(),
+        Ok(None) => Json(json!({"allowed":false})).into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -533,14 +493,14 @@ fn sender(
 }
 
 /// Reads the `author_columns` starting at `col`.
-fn row_sender(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Option<Value>> {
-    Ok(sender(
-        row.get(col)?,
-        row.get(col + 1)?,
-        row.get(col + 2)?,
-        row.get(col + 3)?,
-        row.get(col + 4)?,
-    ))
+fn row_sender(row: &Row, col: usize) -> Option<Value> {
+    sender(
+        row.get(col),
+        row.get(col + 1),
+        row.get(col + 2),
+        row.get(col + 3),
+        row.get(col + 4),
+    )
 }
 
 async fn ui() -> Html<&'static str> {
@@ -586,16 +546,11 @@ pub async fn mcp(
             }
             let args = request["params"]["arguments"].clone();
             let sender = AgentSender::from_headers(&headers);
-            let outcome = tokio::task::spawn_blocking(move || {
-                store.call(&caller, &name, &args, sender.as_ref())
-            })
-            .await;
-            match outcome {
-                Ok(Ok(value)) => json!({"content":[{"type":"text","text":value.to_string()}]}),
-                Ok(Err(error)) => {
+            match store.call(&caller, &name, &args, sender.as_ref()).await {
+                Ok(value) => json!({"content":[{"type":"text","text":value.to_string()}]}),
+                Err(error) => {
                     json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
                 }
-                Err(_) => return fail(-32603, "Board worker failed"),
             }
         }
         _ => return fail(-32601, "Unknown method"),
@@ -603,7 +558,15 @@ pub async fn mcp(
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub use db::Error;
+
+/// PostgreSQL's text cannot hold this one character.
+fn storable<'a>(value: &'a str, key: &str) -> Result<&'a str, Error> {
+    if value.contains('\0') {
+        return Err(format!("Remove the NUL character from {key}").into());
+    }
+    Ok(value)
+}
 
 fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, Error> {
     args[key]
@@ -611,6 +574,7 @@ fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, Error> {
         .map(str::trim)
         .filter(|value| !value.is_empty() && value.len() <= 8192)
         .ok_or_else(|| format!("Invalid {key}").into())
+        .and_then(|value| storable(value, key))
 }
 
 /// An optional text argument; absent and null are the same.
@@ -619,8 +583,9 @@ fn text<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, Error> {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_str()
-            .map(Some)
-            .ok_or_else(|| format!("Expected text for {key}").into()),
+            .ok_or_else(|| format!("Expected text for {key}").into())
+            .and_then(|value| storable(value, key))
+            .map(Some),
     }
 }
 
@@ -653,17 +618,14 @@ fn short<'a>(value: &'a str, key: &str) -> Result<&'a str, Error> {
     Ok(value)
 }
 
-/// The page size a caller asked for, if it asked for one.
+/// The page size a caller asked for, if it asked for one. The two reads that
+/// 0.1 had return everything otherwise, so a client written for 0.1 sees no less.
 fn page(args: &Value) -> Result<Option<i64>, Error> {
     match integer(args, "limit")? {
         Some(limit) if !(1..=200).contains(&limit) => Err("limit must be between 1 and 200".into()),
         limit => Ok(limit),
     }
 }
-
-/// What SQLite reads as no limit. The two reads that 0.1 had return everything
-/// unless the caller asks for a page, so a client written for 0.1 sees no less.
-const EVERYTHING: i64 = -1;
 
 /// How long a lease runs when its holder names no length.
 const DEFAULT_LEASE: i64 = 900;
@@ -702,98 +664,120 @@ fn mentions(body: &str) -> Vec<String> {
 
 /// Queues an event in the transaction that made the change it reports.
 /// `origin` is the chat that caused it, which the host does not wake for it.
-fn queue_event(
+async fn queue_event(
     tx: &Transaction<'_>,
     kind: &str,
     thread: i64,
     mut attributes: Value,
     origin: Option<&str>,
 ) -> Result<(), Error> {
-    let channel: i64 = tx.query_row(
-        "SELECT c.id FROM threads t JOIN channels c ON c.name=t.channel WHERE t.id=?",
-        [thread],
-        |row| row.get(0),
-    )?;
+    let channel: i64 = tx
+        .query_one(
+            "SELECT c.id FROM threads t JOIN channels c ON c.name=t.channel WHERE t.id=$1",
+            &[&thread],
+        )
+        .await?
+        .get(0);
     attributes["channel_id"] = json!(channel);
     attributes["thread_id"] = json!(thread);
     tx.execute(
-        "INSERT INTO pending_events(type,attributes,origin_chat_id) VALUES (?,?,?)",
-        params![kind, attributes.to_string(), origin],
-    )?;
+        "INSERT INTO pending_events(type,attributes,origin_chat_id) VALUES ($1,$2,$3)",
+        &[&kind, &attributes.to_string(), &origin],
+    )
+    .await?;
     Ok(())
 }
 
+/// Adds a channel unless it exists, and returns whether it did. Writes take
+/// turns, so nothing adds it in between.
+async fn add_channel(tx: &Transaction<'_>, name: &str) -> Result<bool, Error> {
+    let added = tx
+        .execute(
+            "INSERT INTO channels(name) SELECT $1::text
+             WHERE NOT EXISTS(SELECT 1 FROM channels WHERE name=$1)",
+            &[&name],
+        )
+        .await?;
+    Ok(added > 0)
+}
+
 /// One tool call: its transaction and who is making it.
-struct Session<'a, 'c> {
-    tx: &'a Transaction<'c>,
+struct Session<'a> {
+    tx: &'a Transaction<'a>,
     publish: bool,
     author: Author<'a>,
 }
 
-impl Session<'_, '_> {
+impl Session<'_> {
     /// `None` for a message thread, which has no status.
-    fn status(&self, thread: i64) -> Result<Option<String>, Error> {
+    async fn status(&self, thread: i64) -> Result<Option<String>, Error> {
         self.tx
-            .query_row("SELECT status FROM overview WHERE id=?", [thread], |row| {
-                row.get::<_, Option<String>>(0)
-            })
-            .optional()?
+            .query_opt("SELECT status FROM overview WHERE id=$1", &[&thread])
+            .await?
+            .map(|row| row.get(0))
             .ok_or_else(|| "Thread not found".into())
     }
 
-    fn emit(&self, kind: &str, thread: i64, attributes: Value) -> Result<(), Error> {
+    async fn emit(&self, kind: &str, thread: i64, attributes: Value) -> Result<(), Error> {
         if !self.publish {
             return Ok(());
         }
         let origin = self.author.chat.map(|chat| chat.chat_id.as_str());
-        queue_event(self.tx, kind, thread, attributes, origin)
+        queue_event(self.tx, kind, thread, attributes, origin).await
     }
 
     /// Appends a message. `system` messages record a state change; they are
     /// part of the thread but are not announced as new conversation.
-    fn post(&self, thread: i64, body: &str, kind: &str) -> Result<i64, Error> {
+    async fn post(&self, thread: i64, body: &str, kind: &str) -> Result<i64, Error> {
         let declared = self.author.declared.as_ref();
-        self.tx.execute(
-            "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
-             VALUES (?,?,?,?,?,?,?)",
-            params![
-                thread,
-                self.author.caller.user_id,
-                body,
-                self.author.email(),
-                kind,
-                declared.map(|(name, _)| name),
-                declared.and_then(|(_, model)| model.as_ref()),
-            ],
-        )?;
-        let id = self.tx.last_insert_rowid();
+        let id: i64 = self
+            .tx
+            .query_one(
+                "INSERT INTO messages(thread,actor,body,sender_email,kind,declared_agent,declared_model)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+                &[
+                    &thread,
+                    &self.author.caller.user_id,
+                    &body,
+                    &self.author.email(),
+                    &kind,
+                    &declared.map(|(name, _)| name),
+                    &declared.and_then(|(_, model)| model.as_ref()),
+                ],
+            )
+            .await?
+            .get(0);
         if let Some(agent) = self.author.chat {
-            self.tx.execute(
-                "INSERT INTO message_agents(message_id,chat_id,name) VALUES (?,?,?)",
-                params![id, agent.chat_id, agent.name],
-            )?;
+            self.tx
+                .execute(
+                    "INSERT INTO message_agents(message_id,chat_id,name) VALUES ($1,$2,$3)",
+                    &[&id, &agent.chat_id, &agent.name],
+                )
+                .await?;
         }
         if kind != "system" {
-            self.emit(MESSAGE_CREATED, thread, json!({"message_id":id}))?;
+            self.emit(MESSAGE_CREATED, thread, json!({"message_id":id}))
+                .await?;
             for name in mentions(body) {
                 self.emit(
                     MENTION_CREATED,
                     thread,
                     json!({"message_id":id,"mentioned":name}),
-                )?;
+                )
+                .await?;
             }
         }
         Ok(id)
     }
 
     /// Reports the status a task has now, after a change that may have moved it.
-    fn task_changed(&self, thread: i64, message: Option<i64>) -> Result<(), Error> {
-        self.task_moved(thread, None, message)
+    async fn task_changed(&self, thread: i64, message: Option<i64>) -> Result<(), Error> {
+        self.task_moved(thread, None, message).await
     }
 
     /// Reports the status a task has now, unless it is still `before`. A
     /// question on a finished task, or one of two answers, moves nothing.
-    fn task_moved(
+    async fn task_moved(
         &self,
         thread: i64,
         before: Option<&str>,
@@ -802,7 +786,7 @@ impl Session<'_, '_> {
         if !self.publish {
             return Ok(());
         }
-        let Some(status) = self.status(thread)? else {
+        let Some(status) = self.status(thread).await? else {
             return Ok(());
         };
         if before == Some(status.as_str()) {
@@ -812,25 +796,27 @@ impl Session<'_, '_> {
         if let Some(message) = message {
             attributes["message_id"] = json!(message);
         }
-        self.emit(TASK_CHANGED, thread, attributes)
+        self.emit(TASK_CHANGED, thread, attributes).await
     }
 
     /// Finishing or reopening a task unblocks or blocks the tasks that wait on it.
-    fn dependents_changed(&self, thread: i64) -> Result<(), Error> {
+    async fn dependents_changed(&self, thread: i64) -> Result<(), Error> {
         if !self.publish {
             return Ok(());
         }
-        let mut statement = self
+        let waiting = self
             .tx
-            .prepare("SELECT id FROM threads WHERE dependency=? AND kind='task' AND done=0")?;
-        let waiting = statement
-            .query_map([thread], |row| row.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for id in waiting {
-            if let Some(status) = self.status(id)? {
+            .query(
+                "SELECT id FROM threads WHERE dependency=$1 AND kind='task' AND NOT done ORDER BY id",
+                &[&thread],
+            )
+            .await?;
+        for row in waiting {
+            let id: i64 = row.get(0);
+            if let Some(status) = self.status(id).await? {
                 // No origin: the chat that finished or reopened the task did
                 // not touch these, and should hear what became of them too.
-                queue_event(self.tx, TASK_CHANGED, id, json!({"status":status}), None)?;
+                queue_event(self.tx, TASK_CHANGED, id, json!({"status":status}), None).await?;
             }
         }
         Ok(())
@@ -839,15 +825,18 @@ impl Session<'_, '_> {
     /// Applies `change` only while this author holds the task's lease, which
     /// includes the time the task waits on a decision. A lease taken before
     /// holders were recorded belongs to any agent of its user.
-    fn while_held(&self, thread: i64, change: &str) -> Result<(), Error> {
-        let changed = self.tx.execute(
-            &format!(
-                "UPDATE threads SET {change} WHERE id=?3 AND kind='task' AND done=0
-                 AND (SELECT held FROM overview WHERE id=?3)
-                 AND owner=?1 AND (owner_agent IS ?2 OR holder IS NULL)"
-            ),
-            params![self.author.caller.user_id, self.author.key(), thread],
-        )?;
+    async fn while_held(&self, thread: i64, change: &str) -> Result<(), Error> {
+        let changed = self
+            .tx
+            .execute(
+                &format!(
+                    "UPDATE threads SET {change} WHERE id=$3 AND kind='task' AND NOT done
+                     AND (SELECT held FROM overview WHERE id=$3)
+                     AND owner=$1 AND (owner_agent IS NOT DISTINCT FROM $2 OR holder IS NULL)"
+                ),
+                &[&self.author.caller.user_id, &self.author.key(), &thread],
+            )
+            .await?;
         if changed == 0 {
             return Err("Active lease required".into());
         }
@@ -855,25 +844,28 @@ impl Session<'_, '_> {
     }
 }
 
-fn run(
+async fn run(
     store: &BoardStore,
     caller: &AuthenticatedCaller,
     sender: Option<&AgentSender>,
     name: &str,
     args: &Value,
 ) -> Result<Value, Error> {
-    let mut database = Connection::open(store.path())?;
-    database.busy_timeout(std::time::Duration::from_secs(5))?;
-    database.execute_batch("PRAGMA foreign_keys=ON")?;
-    let tx = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let author = Author::new(
+        caller,
+        sender,
+        if is_read(name) { &Value::Null } else { args },
+    )?;
+    let mut connection = store.database.connection().await?;
+    let tx = if is_read(name) {
+        Database::read(&mut connection).await?
+    } else {
+        Database::write(&mut connection).await?
+    };
     let board = Session {
         tx: &tx,
         publish: store.publish_events,
-        author: Author::new(
-            caller,
-            sender,
-            if is_read(name) { &Value::Null } else { args },
-        )?,
+        author,
     };
     let actor = caller.user_id;
     let thread = || {
@@ -891,24 +883,29 @@ fn run(
             {
                 return Err("Use a channel name of up to 80 characters without a leading #".into());
             }
-            if tx.execute("INSERT OR IGNORE INTO channels(name) VALUES (?)", [channel])? == 0 {
+            if !add_channel(&tx, channel).await? {
                 return Err("A channel with that name already exists".into());
             }
             json!({"name":channel})
         }
         "list_channels" => {
-            let mut statement =
-                tx.prepare("SELECT name,id FROM channels ORDER BY name COLLATE NOCASE")?;
             let include_ids = flag(args, "include_ids")?.unwrap_or(false);
-            let rows = statement.query_map([], |row| {
-                let name: String = row.get(0)?;
-                Ok(if include_ids {
-                    json!({"id":row.get::<_, i64>(1)?, "name":name})
-                } else {
-                    json!(name)
+            let rows = tx
+                .query(
+                    "SELECT name,id FROM channels ORDER BY lower(name) COLLATE \"C\",id",
+                    &[],
+                )
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    let name: String = row.get(0);
+                    if include_ids {
+                        json!({"id":row.get::<_, i64>(1), "name":name})
+                    } else {
+                        json!(name)
+                    }
                 })
-            })?;
-            json!(rows.collect::<Result<Vec<_>, _>>()?)
+                .collect()
         }
         "create_thread" => {
             let kind = match text(args, "kind")? {
@@ -926,156 +923,163 @@ fn run(
             }
             if let Some(dependency) = dependency {
                 let waits_on: Option<String> = tx
-                    .query_row("SELECT kind FROM threads WHERE id=?", [dependency], |row| {
-                        row.get(0)
-                    })
-                    .optional()?;
+                    .query_opt("SELECT kind FROM threads WHERE id=$1", &[&dependency])
+                    .await?
+                    .map(|row| row.get(0));
                 if waits_on.as_deref() != Some("task") {
                     return Err("depends_on must name an existing task".into());
                 }
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO channels(name) VALUES (?)",
-                [field(args, "channel")?],
-            )?;
-            tx.execute(
-                "INSERT INTO threads(channel,title,label,dependency,kind) VALUES (?,?,?,?,?)",
-                params![
-                    field(args, "channel")?,
-                    field(args, "title")?,
-                    label,
-                    dependency,
-                    kind
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            let message = board.post(id, field(args, "body")?, "message")?;
-            board.task_changed(id, Some(message))?;
+            let (channel, title) = (field(args, "channel")?, field(args, "title")?);
+            let body = field(args, "body")?;
+            add_channel(&tx, channel).await?;
+            let id: i64 = tx
+                .query_one(
+                    "INSERT INTO threads(channel,title,label,dependency,kind)
+                     VALUES ($1,$2,$3,$4,$5) RETURNING id",
+                    &[&channel, &title, &label, &dependency, &kind],
+                )
+                .await?
+                .get(0);
+            let message = board.post(id, body, "message").await?;
+            board.task_changed(id, Some(message)).await?;
             json!({"id":id})
         }
         "list_threads" => {
             let preview = flag(args, "preview")?.unwrap_or(false);
             let author = author_columns("m", "a");
-            let mut statement = tx.prepare(&format!(
+            let sql = format!(
                 "SELECT t.id,t.channel,t.title,t.label,t.kind,t.status,t.owner,t.holder,
                     t.lease_expires,t.dependency,m.actor,m.body,m.created,
                     (SELECT count(*) FROM messages WHERE thread=t.id AND id>m.id AND kind<>'system'),
                     (SELECT max(id) FROM messages WHERE thread=t.id), {author}
                  FROM overview t JOIN messages m ON m.id=(SELECT min(id) FROM messages WHERE thread=t.id)
                  LEFT JOIN message_agents a ON a.message_id=m.id
-                 WHERE (?1 IS NULL OR t.channel=?1) AND (?2 IS NULL OR t.status=?2)
-                   AND (?3 IS NULL OR t.kind=?3) AND (?4 IS NULL OR t.id<?4)
-                 ORDER BY t.id DESC LIMIT ?5"
-            ))?;
-            let rows = statement.query_map(
-                params![
-                    text(args, "channel")?,
-                    text(args, "status")?,
-                    text(args, "kind")?,
-                    integer(args, "before_id")?,
-                    page(args)?.unwrap_or(EVERYTHING)
-                ],
-                |row| {
-                    let kind: String = row.get(4)?;
-                    let body: String = row.get(11)?;
+                 WHERE ($1::text IS NULL OR t.channel=$1) AND ($2::text IS NULL OR t.status=$2)
+                   AND ($3::text IS NULL OR t.kind=$3) AND ($4::bigint IS NULL OR t.id<$4)
+                 ORDER BY t.id DESC LIMIT $5::bigint"
+            );
+            let rows = tx
+                .query(
+                    &sql,
+                    &[
+                        &text(args, "channel")?,
+                        &text(args, "status")?,
+                        &text(args, "kind")?,
+                        &integer(args, "before_id")?,
+                        &page(args)?,
+                    ],
+                )
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    let kind: String = row.get(4);
+                    let body: String = row.get(11);
                     let cut = preview
                         .then(|| body.char_indices().nth(280).map(|(index, _)| index))
                         .flatten();
                     let mut thread = json!({
-                        "id":row.get::<_,i64>(0)?, "channel":row.get::<_,String>(1)?,
-                        "title":row.get::<_,String>(2)?, "kind":kind,
-                        "actor":row.get::<_,i32>(10)?, "body":&body[..cut.unwrap_or(body.len())],
-                        "created":row.get::<_,i64>(12)?, "replies":row.get::<_,i64>(13)?,
-                        "last_message_id":row.get::<_,i64>(14)?
+                        "id":row.get::<_,i64>(0), "channel":row.get::<_,String>(1),
+                        "title":row.get::<_,String>(2), "kind":kind,
+                        "actor":row.get::<_,i32>(10), "body":&body[..cut.unwrap_or(body.len())],
+                        "created":row.get::<_,i64>(12), "replies":row.get::<_,i64>(13),
+                        "last_message_id":row.get::<_,i64>(14)
                     });
                     if cut.is_some() {
                         thread["body_truncated"] = json!(true);
                     }
                     if kind == "task" {
-                        thread["label"] = json!(row.get::<_, String>(3)?);
-                        thread["status"] = json!(row.get::<_, Option<String>>(5)?);
-                        thread["owner"] = json!(row.get::<_, Option<i32>>(6)?);
-                        thread["depends_on"] = json!(row.get::<_, Option<i64>>(9)?);
-                        let holder = row.get::<_, Option<String>>(7)?;
+                        thread["label"] = json!(row.get::<_, String>(3));
+                        thread["status"] = json!(row.get::<_, Option<String>>(5));
+                        thread["owner"] = json!(row.get::<_, Option<i32>>(6));
+                        thread["depends_on"] = json!(row.get::<_, Option<i64>>(9));
+                        let holder = row.get::<_, Option<String>>(7);
                         if let Some(holder) =
                             holder.and_then(|holder| serde_json::from_str::<Value>(&holder).ok())
                         {
                             thread["holder"] = holder;
                         }
-                        if let Some(expires) = row.get::<_, Option<i64>>(8)? {
+                        if let Some(expires) = row.get::<_, Option<i64>>(8) {
                             thread["lease_expires"] = json!(expires);
                         }
                     }
-                    if let Some(sender) = row_sender(row, 15)? {
+                    if let Some(sender) = row_sender(row, 15) {
                         thread["sender"] = sender;
                     }
-                    Ok(thread)
-                },
-            )?;
-            json!(rows.collect::<Result<Vec<_>, _>>()?)
+                    thread
+                })
+                .collect()
         }
         "read_thread" => {
             let author = author_columns("m", "a");
-            let mut statement = tx.prepare(&format!(
+            let sql = format!(
                 "SELECT m.id,m.actor,m.body,m.created,m.kind,d.id,d.options,d.choice, {author}
                  FROM messages m LEFT JOIN message_agents a ON a.message_id=m.id
                  LEFT JOIN decisions d ON d.question_message=m.id
-                 WHERE m.thread=?1 AND (?2 IS NULL OR m.id=?2) AND (?3 IS NULL OR m.id>?3)
-                 ORDER BY m.id LIMIT ?4"
-            ))?;
-            let rows = statement.query_map(
-                params![
-                    thread()?,
-                    integer(args, "message_id")?,
-                    integer(args, "after_id")?,
-                    page(args)?.unwrap_or(EVERYTHING)
-                ],
-                |row| {
+                 WHERE m.thread=$1 AND ($2::bigint IS NULL OR m.id=$2) AND ($3::bigint IS NULL OR m.id>$3)
+                 ORDER BY m.id LIMIT $4::bigint"
+            );
+            let rows = tx
+                .query(
+                    &sql,
+                    &[
+                        &thread()?,
+                        &integer(args, "message_id")?,
+                        &integer(args, "after_id")?,
+                        &page(args)?,
+                    ],
+                )
+                .await?;
+            rows.iter()
+                .map(|row| {
                     let mut message = json!({
-                        "id":row.get::<_,i64>(0)?,
-                        "actor":row.get::<_,i32>(1)?,
-                        "body":row.get::<_,String>(2)?,
-                        "created":row.get::<_,i64>(3)?
+                        "id":row.get::<_,i64>(0),
+                        "actor":row.get::<_,i32>(1),
+                        "body":row.get::<_,String>(2),
+                        "created":row.get::<_,i64>(3)
                     });
-                    let kind: String = row.get(4)?;
+                    let kind: String = row.get(4);
                     if kind != "message" {
                         message["kind"] = json!(kind);
                     }
-                    if let Some(decision) = row.get::<_, Option<i64>>(5)? {
-                        let options: String = row.get(6)?;
+                    if let Some(decision) = row.get::<_, Option<i64>>(5) {
+                        let options: String = row.get(6);
                         message["decision"] = json!({
                             "id":decision,
                             "options":serde_json::from_str::<Value>(&options).unwrap_or_default(),
-                            "choice":row.get::<_,Option<String>>(7)?
+                            "choice":row.get::<_,Option<String>>(7)
                         });
                     }
-                    if let Some(sender) = row_sender(row, 8)? {
+                    if let Some(sender) = row_sender(row, 8) {
                         message["sender"] = sender;
                     }
-                    Ok(message)
-                },
-            )?;
-            json!(rows.collect::<Result<Vec<_>, _>>()?)
+                    message
+                })
+                .collect()
         }
         "catch_up" => {
             let channel = text(args, "channel")?;
-            let mut summary = json!({
-                "cursor":tx.query_row("SELECT coalesce(max(id),0) FROM messages", [], |row| row.get::<_,i64>(0))?,
-                "revision":tx.query_row("SELECT revision FROM board_state", [], |row| row.get::<_,i64>(0))?
-            });
+            let now = tx
+                .query_one(
+                    "SELECT (SELECT coalesce(max(id),0) FROM messages),revision FROM board_state",
+                    &[],
+                )
+                .await?;
+            let mut summary =
+                json!({"cursor":now.get::<_, i64>(0), "revision":now.get::<_, i64>(1)});
             if let Some(after) = integer(args, "after_id")? {
                 // One answer names at most 50 threads. When more have changed
                 // it covers the oldest changes only and its cursor stops where
                 // they end, so the next call continues without a gap.
                 let beyond: Option<i64> = tx
-                    .query_row(
-                        "SELECT min(m.id) FROM threads t JOIN messages m ON m.thread=t.id AND m.id>?1
-                         WHERE (?2 IS NULL OR t.channel=?2)
+                    .query_opt(
+                        "SELECT min(m.id) FROM threads t JOIN messages m ON m.thread=t.id AND m.id>$1
+                         WHERE ($2::text IS NULL OR t.channel=$2)
                          GROUP BY t.id ORDER BY min(m.id) LIMIT 1 OFFSET 50",
-                        params![after, channel],
-                        |row| row.get(0),
+                        &[&after, &channel],
                     )
-                    .optional()?;
+                    .await?
+                    .map(|row| row.get(0));
                 let through = match beyond {
                     Some(beyond) => {
                         summary["cursor"] = json!(beyond - 1);
@@ -1084,121 +1088,139 @@ fn run(
                     }
                     None => i64::MAX,
                 };
-                let mut statement = tx.prepare(
-                    "SELECT t.id,t.channel,t.title,t.kind,t.status,count(m.id),max(m.id)
-                     FROM overview t JOIN messages m ON m.thread=t.id AND m.id>?1 AND m.id<=?3
-                     WHERE (?2 IS NULL OR t.channel=?2)
-                     GROUP BY t.id ORDER BY max(m.id) DESC",
-                )?;
-                let updated = statement
-                    .query_map(params![after, channel, through], |row| {
+                let updated = tx
+                    .query(
+                        "SELECT t.id,t.channel,t.title,t.kind,t.status,count(m.id),max(m.id)
+                         FROM overview t JOIN messages m ON m.thread=t.id AND m.id>$1 AND m.id<=$3
+                         WHERE ($2::text IS NULL OR t.channel=$2)
+                         GROUP BY t.id,t.channel,t.title,t.kind,t.status ORDER BY max(m.id) DESC",
+                        &[&after, &channel, &through],
+                    )
+                    .await?;
+                summary["updated"] = updated
+                    .iter()
+                    .map(|row| {
                         let mut thread = json!({
-                            "id":row.get::<_,i64>(0)?, "channel":row.get::<_,String>(1)?,
-                            "title":row.get::<_,String>(2)?, "kind":row.get::<_,String>(3)?,
-                            "new_messages":row.get::<_,i64>(5)?, "last_message_id":row.get::<_,i64>(6)?
+                            "id":row.get::<_,i64>(0), "channel":row.get::<_,String>(1),
+                            "title":row.get::<_,String>(2), "kind":row.get::<_,String>(3),
+                            "new_messages":row.get::<_,i64>(5), "last_message_id":row.get::<_,i64>(6)
                         });
-                        if let Some(status) = row.get::<_, Option<String>>(4)? {
+                        if let Some(status) = row.get::<_, Option<String>>(4) {
                             thread["status"] = json!(status);
                         }
-                        Ok(thread)
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                summary["updated"] = json!(updated);
+                        thread
+                    })
+                    .collect();
             }
-            let mut counts = serde_json::Map::new();
-            let mut statement = tx.prepare(
-                "SELECT status,count(*) FROM overview
-                 WHERE kind='task' AND status<>'done' AND (?1 IS NULL OR channel=?1) GROUP BY status",
-            )?;
-            for row in statement.query_map([channel], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })? {
-                let (status, count) = row?;
-                counts.insert(status, json!(count));
-            }
+            let counts: serde_json::Map<String, Value> = tx
+                .query(
+                    "SELECT status,count(*) FROM overview
+                     WHERE kind='task' AND status<>'done' AND ($1::text IS NULL OR channel=$1) GROUP BY status",
+                    &[&channel],
+                )
+                .await?
+                .iter()
+                .map(|row| (row.get(0), json!(row.get::<_, i64>(1))))
+                .collect();
             let mut tasks = json!({"counts":counts});
-            // Oldest first: the order claim_task hands tasks out in.
-            let mut statement = tx.prepare(
-                "SELECT id,channel,title,label FROM overview
-                 WHERE kind='task' AND status=?1 AND (?2 IS NULL OR channel=?2) ORDER BY id LIMIT 25",
-            )?;
             for status in ["ready", "blocked", "needs-decision"] {
-                let rows = statement.query_map(params![status, channel], |row| {
-                    let mut task = json!({
-                        "id":row.get::<_,i64>(0)?, "channel":row.get::<_,String>(1)?,
-                        "title":row.get::<_,String>(2)?
-                    });
-                    let label: String = row.get(3)?;
-                    if !label.is_empty() {
-                        task["label"] = json!(label);
-                    }
-                    Ok(task)
-                })?;
-                tasks[status] = json!(rows.collect::<Result<Vec<_>, _>>()?);
+                // Oldest first: the order claim_task hands tasks out in.
+                let rows = tx
+                    .query(
+                        "SELECT id,channel,title,label FROM overview
+                         WHERE kind='task' AND status=$1 AND ($2::text IS NULL OR channel=$2) ORDER BY id LIMIT 25",
+                        &[&status, &channel],
+                    )
+                    .await?;
+                tasks[status] = rows
+                    .iter()
+                    .map(|row| {
+                        let mut task = json!({
+                            "id":row.get::<_,i64>(0), "channel":row.get::<_,String>(1),
+                            "title":row.get::<_,String>(2)
+                        });
+                        let label: String = row.get(3);
+                        if !label.is_empty() {
+                            task["label"] = json!(label);
+                        }
+                        task
+                    })
+                    .collect();
             }
             summary["tasks"] = tasks;
-            let mut statement = tx.prepare(
-                "SELECT d.id,d.thread,t.channel,q.body,d.options FROM decisions d
-                 JOIN threads t ON t.id=d.thread JOIN messages q ON q.id=d.question_message
-                 WHERE d.choice IS NULL AND (?1 IS NULL OR t.channel=?1) ORDER BY d.id LIMIT 25",
-            )?;
-            let open = statement.query_map([channel], |row| {
-                let options: String = row.get(4)?;
-                Ok(json!({
-                    "id":row.get::<_,i64>(0)?, "thread_id":row.get::<_,i64>(1)?,
-                    "channel":row.get::<_,String>(2)?, "question":row.get::<_,String>(3)?,
-                    "options":serde_json::from_str::<Value>(&options).unwrap_or_default()
-                }))
-            })?;
-            summary["open_decisions"] = json!(open.collect::<Result<Vec<_>, _>>()?);
+            let open = tx
+                .query(
+                    "SELECT d.id,d.thread,t.channel,q.body,d.options FROM decisions d
+                     JOIN threads t ON t.id=d.thread JOIN messages q ON q.id=d.question_message
+                     WHERE d.choice IS NULL AND ($1::text IS NULL OR t.channel=$1) ORDER BY d.id LIMIT 25",
+                    &[&channel],
+                )
+                .await?;
+            summary["open_decisions"] = open
+                .iter()
+                .map(|row| {
+                    let options: String = row.get(4);
+                    json!({
+                        "id":row.get::<_,i64>(0), "thread_id":row.get::<_,i64>(1),
+                        "channel":row.get::<_,String>(2), "question":row.get::<_,String>(3),
+                        "options":serde_json::from_str::<Value>(&options).unwrap_or_default()
+                    })
+                })
+                .collect();
             summary
         }
         "claim_task" => {
             let seconds = lease(args)?;
             let id = match integer(args, "id")? {
-                Some(id) => match board.status(id)?.as_deref() {
+                Some(id) => match board.status(id).await?.as_deref() {
                     Some("ready") => id,
                     Some(status) => return Err(format!("Task is {status}").into()),
                     None => return Err("That thread is a message, not a task".into()),
                 },
                 None => {
                     let channel = text(args, "channel")?.ok_or("Pass id, or channel")?;
-                    tx.query_row(
-                        "SELECT id FROM overview WHERE channel=?1 AND status='ready'
-                         AND (?2 IS NULL OR label=?2) ORDER BY id LIMIT 1",
-                        params![channel, text(args, "label")?],
-                        |row| row.get(0),
+                    tx.query_opt(
+                        "SELECT id FROM overview WHERE channel=$1 AND status='ready'
+                         AND ($2::text IS NULL OR label=$2) ORDER BY id LIMIT 1",
+                        &[&channel, &text(args, "label")?],
                     )
-                    .optional()?
+                    .await?
                     .ok_or("No ready task")?
+                    .get(0)
                 }
             };
             tx.execute(
-                "UPDATE threads SET owner=?,owner_agent=?,holder=?,lapse_told=0,expires=unixepoch()+? WHERE id=?",
-                params![
-                    actor,
-                    board.author.key(),
-                    board.author.shown().map(|holder| holder.to_string()),
-                    seconds,
-                    id
+                "UPDATE threads SET owner=$1,owner_agent=$2,holder=$3,lapse_told=false,
+                     expires=unixepoch()+$4::bigint WHERE id=$5",
+                &[
+                    &actor,
+                    &board.author.key(),
+                    &board.author.shown().map(|holder| holder.to_string()),
+                    &seconds,
+                    &id,
                 ],
-            )?;
-            let message = board.post(id, "claimed this task", "system")?;
-            board.task_changed(id, Some(message))?;
+            )
+            .await?;
+            let message = board.post(id, "claimed this task", "system").await?;
+            board.task_changed(id, Some(message)).await?;
             json!({"id":id,"lease_seconds":seconds})
         }
         "renew_task" => {
             let (id, seconds) = (thread()?, lease(args)?);
-            board.while_held(id, &format!("expires=unixepoch()+{seconds}"))?;
+            board
+                .while_held(id, &format!("expires=unixepoch()+{seconds}"))
+                .await?;
             json!({"id":id,"lease_seconds":seconds})
         }
         "complete_task" => {
             let id = thread()?;
             let body = field(args, "body")?;
-            board.while_held(id, "done=1,expires=unixepoch()+900")?;
-            let message = board.post(id, body, "message")?;
-            board.task_changed(id, Some(message))?;
-            board.dependents_changed(id)?;
+            board
+                .while_held(id, "done=true,expires=unixepoch()+900")
+                .await?;
+            let message = board.post(id, body, "message").await?;
+            board.task_changed(id, Some(message)).await?;
+            board.dependents_changed(id).await?;
             json!({"id":id})
         }
         "release_task" => {
@@ -1209,30 +1231,35 @@ fn run(
             if note.is_some() {
                 field(args, "body")?;
             }
-            board.while_held(id, "expires=0")?;
-            let message = board.post(
-                id,
-                &note.map_or("released this task".to_owned(), |note| {
-                    format!("released this task: {note}")
-                }),
-                "system",
-            )?;
-            board.task_changed(id, Some(message))?;
+            board.while_held(id, "expires=0").await?;
+            let message = board
+                .post(
+                    id,
+                    &note.map_or("released this task".to_owned(), |note| {
+                        format!("released this task: {note}")
+                    }),
+                    "system",
+                )
+                .await?;
+            board.task_changed(id, Some(message)).await?;
             json!({"id":id})
         }
         "reopen_task" => {
             let id = thread()?;
             let reason = field(args, "body")?;
-            if board.status(id)?.as_deref() != Some("done") {
+            if board.status(id).await?.as_deref() != Some("done") {
                 return Err("Only a done task can be reopened".into());
             }
             tx.execute(
-                "UPDATE threads SET done=0,expires=0,owner=NULL,owner_agent=NULL,holder=NULL WHERE id=?",
-                [id],
-            )?;
-            let message = board.post(id, &format!("reopened this task: {reason}"), "system")?;
-            board.task_changed(id, Some(message))?;
-            board.dependents_changed(id)?;
+                "UPDATE threads SET done=false,expires=0,owner=NULL,owner_agent=NULL,holder=NULL WHERE id=$1",
+                &[&id],
+            )
+            .await?;
+            let message = board
+                .post(id, &format!("reopened this task: {reason}"), "system")
+                .await?;
+            board.task_changed(id, Some(message)).await?;
+            board.dependents_changed(id).await?;
             json!({"id":id})
         }
         "convert_to_task" => {
@@ -1241,31 +1268,32 @@ fn run(
             if !label.is_empty() {
                 short(label, "label")?;
             }
-            if board.status(id)?.is_some() {
+            if board.status(id).await?.is_some() {
                 return Err("That thread is already a task".into());
             }
             tx.execute(
-                "UPDATE threads SET kind='task',label=? WHERE id=?",
-                params![label, id],
-            )?;
-            let message = board.post(id, "made this a task", "system")?;
-            board.task_changed(id, Some(message))?;
+                "UPDATE threads SET kind='task',label=$1 WHERE id=$2",
+                &[&label, &id],
+            )
+            .await?;
+            let message = board.post(id, "made this a task", "system").await?;
+            board.task_changed(id, Some(message)).await?;
             json!({"id":id})
         }
         "reply" => {
             let id = thread()?;
-            board.status(id)?;
-            board.post(id, field(args, "body")?, "message")?;
+            board.status(id).await?;
+            board.post(id, field(args, "body")?, "message").await?;
             json!({"id":id})
         }
         "ask_decision" => {
             let id = thread()?;
-            board.status(id)?;
+            board.status(id).await?;
             // A lease that already ran out is over, even if the 15-second
             // look has not said so yet. Saying so now keeps the wait that
             // starts here from holding it for its old holder.
-            note_lapses(&tx, board.publish, Some(id))?;
-            let before = board.status(id)?;
+            note_lapses(&tx, board.publish, Some(id)).await?;
+            let before = board.status(id).await?;
             let question = field(args, "question")?;
             let options = args["options"]
                 .as_array()
@@ -1293,36 +1321,42 @@ fn run(
             let supersedes = integer(args, "supersedes")?;
             if let Some(earlier) = supersedes {
                 let settled: Option<bool> = tx
-                    .query_row(
-                        "SELECT choice IS NOT NULL FROM decisions WHERE id=? AND thread=?",
-                        params![earlier, id],
-                        |row| row.get(0),
+                    .query_opt(
+                        "SELECT choice IS NOT NULL FROM decisions WHERE id=$1 AND thread=$2",
+                        &[&earlier, &id],
                     )
-                    .optional()?;
+                    .await?
+                    .map(|row| row.get(0));
                 if settled != Some(true) {
                     return Err("supersedes must name an answered decision in this thread".into());
                 }
             }
-            let message = board.post(id, question, "decision")?;
-            tx.execute(
-                "INSERT INTO decisions(thread,question_message,options,asked_by,asked_agent,supersedes)
-                 VALUES (?,?,?,?,?,?)",
-                params![
+            let message = board.post(id, question, "decision").await?;
+            let decision: i64 = tx
+                .query_one(
+                    "INSERT INTO decisions(thread,question_message,options,asked_by,asked_agent,supersedes)
+                     VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+                    &[
+                        &id,
+                        &message,
+                        &json!(options).to_string(),
+                        &actor,
+                        &board.author.key(),
+                        &supersedes,
+                    ],
+                )
+                .await?
+                .get(0);
+            board
+                .emit(
+                    DECISION_REQUESTED,
                     id,
-                    message,
-                    json!(options).to_string(),
-                    actor,
-                    board.author.key(),
-                    supersedes
-                ],
-            )?;
-            let decision = tx.last_insert_rowid();
-            board.emit(
-                DECISION_REQUESTED,
-                id,
-                json!({"decision_id":decision,"message_id":message}),
-            )?;
-            board.task_moved(id, before.as_deref(), Some(message))?;
+                    json!({"decision_id":decision,"message_id":message}),
+                )
+                .await?;
+            board
+                .task_moved(id, before.as_deref(), Some(message))
+                .await?;
             json!({"decision_id":decision,"id":id})
         }
         "answer_decision" => {
@@ -1334,15 +1368,16 @@ fn run(
             if note.is_some() {
                 field(args, "note")?;
             }
-            let (id, options, settled, asked_by, asked_agent): (i64, String, bool, i32, Option<String>) = tx
-                .query_row(
-                    "SELECT thread,options,choice IS NOT NULL,asked_by,asked_agent FROM decisions WHERE id=?",
-                    [decision],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            let asked = tx
+                .query_opt(
+                    "SELECT thread,options,choice IS NOT NULL,asked_by,asked_agent FROM decisions WHERE id=$1",
+                    &[&decision],
                 )
-                .optional()?
+                .await?
                 .ok_or("Decision not found")?;
-            if settled {
+            let (id, options): (i64, String) = (asked.get(0), asked.get(1));
+            let (asked_by, asked_agent): (i32, Option<String>) = (asked.get(3), asked.get(4));
+            if asked.get(2) {
                 return Err(
                     "That decision is already answered. Ask a new one that supersedes it.".into(),
                 );
@@ -1357,40 +1392,48 @@ fn run(
             if !options.iter().any(|option| option == choice) {
                 return Err(format!("Choose one of: {}", options.join(" | ")).into());
             }
-            let before = board.status(id)?;
-            let message = board.post(
-                id,
-                &note.map_or(format!("Decided: {choice}"), |note| {
-                    format!("Decided: {choice}\n\n{note}")
-                }),
-                "answer",
-            )?;
+            let before = board.status(id).await?;
+            let message = board
+                .post(
+                    id,
+                    &note.map_or(format!("Decided: {choice}"), |note| {
+                        format!("Decided: {choice}\n\n{note}")
+                    }),
+                    "answer",
+                )
+                .await?;
             tx.execute(
-                "UPDATE decisions SET choice=?,note=?,answer_message=?,answered_via=? WHERE id=?",
-                params![choice, note, message, board.author.via(), decision],
-            )?;
+                "UPDATE decisions SET choice=$1,note=$2,answer_message=$3,answered_via=$4 WHERE id=$5",
+                &[&choice, &note, &message, &board.author.via(), &decision],
+            )
+            .await?;
             // The wait is over, so the lease's clock runs again. A lease that
             // was held through the wait (taken, and its end never announced)
             // gets a full default lease from now, for its holder to pick the
             // task back up.
             tx.execute(
-                "UPDATE threads SET expires=max(expires,unixepoch()+?2) WHERE id=?1 AND done=0
-                 AND expires>0 AND lapse_told=0
-                 AND NOT EXISTS(SELECT 1 FROM decisions WHERE thread=?1 AND choice IS NULL)",
-                params![id, DEFAULT_LEASE],
-            )?;
-            board.emit(
-                DECISION_ANSWERED,
-                id,
-                json!({"decision_id":decision,"message_id":message}),
-            )?;
-            board.task_moved(id, before.as_deref(), Some(message))?;
+                "UPDATE threads SET expires=greatest(expires,unixepoch()+$2::bigint) WHERE id=$1 AND NOT done
+                 AND expires>0 AND NOT lapse_told
+                 AND NOT EXISTS(SELECT 1 FROM decisions WHERE thread=$1 AND choice IS NULL)",
+                &[&id, &DEFAULT_LEASE],
+            )
+            .await?;
+            board
+                .emit(
+                    DECISION_ANSWERED,
+                    id,
+                    json!({"decision_id":decision,"message_id":message}),
+                )
+                .await?;
+            board
+                .task_moved(id, before.as_deref(), Some(message))
+                .await?;
             json!({"decision_id":decision,"id":id,"choice":choice})
         }
         "list_decisions" => {
             // Whoever wrote the question asked; whoever wrote the answer decided.
             let (asker, answerer) = (author_columns("m", "a"), author_columns("n", "b"));
-            let mut statement = tx.prepare(&format!(
+            let sql = format!(
                 "SELECT d.id,d.thread,t.channel,t.title,m.body,d.options,m.created,d.supersedes,
                     d.choice,d.note,d.answered_via,n.created, {asker}, {answerer}
                  FROM decisions d JOIN threads t ON t.id=d.thread
@@ -1398,58 +1441,64 @@ fn run(
                  LEFT JOIN message_agents a ON a.message_id=m.id
                  LEFT JOIN messages n ON n.id=d.answer_message
                  LEFT JOIN message_agents b ON b.message_id=n.id
-                 WHERE (?1 IS NULL OR t.channel=?1) AND (?2=0 OR d.choice IS NULL)
-                 ORDER BY d.id DESC LIMIT ?3"
-            ))?;
-            let rows = statement.query_map(
-                params![
-                    text(args, "channel")?,
-                    flag(args, "open_only")?.unwrap_or(true),
-                    page(args)?.unwrap_or(50)
-                ],
-                |row| {
-                    let options: String = row.get(5)?;
+                 WHERE ($1::text IS NULL OR t.channel=$1) AND (NOT $2::boolean OR d.choice IS NULL)
+                 ORDER BY d.id DESC LIMIT $3::bigint"
+            );
+            let rows = tx
+                .query(
+                    &sql,
+                    &[
+                        &text(args, "channel")?,
+                        &flag(args, "open_only")?.unwrap_or(true),
+                        &page(args)?.unwrap_or(50),
+                    ],
+                )
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    let options: String = row.get(5);
                     let mut decision = json!({
-                        "id":row.get::<_,i64>(0)?, "thread_id":row.get::<_,i64>(1)?,
-                        "channel":row.get::<_,String>(2)?, "title":row.get::<_,String>(3)?,
-                        "question":row.get::<_,String>(4)?,
+                        "id":row.get::<_,i64>(0), "thread_id":row.get::<_,i64>(1),
+                        "channel":row.get::<_,String>(2), "title":row.get::<_,String>(3),
+                        "question":row.get::<_,String>(4),
                         "options":serde_json::from_str::<Value>(&options).unwrap_or_default(),
-                        "asked_at":row.get::<_,i64>(6)?
+                        "asked_at":row.get::<_,i64>(6)
                     });
-                    if let Some(asker) = row_sender(row, 12)? {
+                    if let Some(asker) = row_sender(row, 12) {
                         decision["asked_by"] = asker;
                     }
-                    if let Some(earlier) = row.get::<_, Option<i64>>(7)? {
+                    if let Some(earlier) = row.get::<_, Option<i64>>(7) {
                         decision["supersedes"] = json!(earlier);
                     }
-                    if let Some(choice) = row.get::<_, Option<String>>(8)? {
+                    if let Some(choice) = row.get::<_, Option<String>>(8) {
                         decision["choice"] = json!(choice);
-                        decision["answered_via"] = json!(row.get::<_, Option<String>>(10)?);
-                        decision["answered_at"] = json!(row.get::<_, Option<i64>>(11)?);
-                        if let Some(note) = row.get::<_, Option<String>>(9)? {
+                        decision["answered_via"] = json!(row.get::<_, Option<String>>(10));
+                        decision["answered_at"] = json!(row.get::<_, Option<i64>>(11));
+                        if let Some(note) = row.get::<_, Option<String>>(9) {
                             decision["note"] = json!(note);
                         }
-                        if let Some(answerer) = row_sender(row, 17)? {
+                        if let Some(answerer) = row_sender(row, 17) {
                             decision["answered_by"] = answerer;
                         }
                     }
-                    Ok(decision)
-                },
-            )?;
-            json!(rows.collect::<Result<Vec<_>, _>>()?)
+                    decision
+                })
+                .collect()
         }
         _ => return Err("Unknown tool".into()),
     };
     if !is_read(name) {
-        tx.execute("UPDATE board_state SET revision=revision+1", [])?;
+        tx.execute("UPDATE board_state SET revision=revision+1", &[])
+            .await?;
     }
-    tx.commit()?;
+    tx.commit().await?;
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestBoard;
 
     #[test]
     fn ready_schema_advertises_each_tool_once_with_its_real_http_method() {
@@ -1474,8 +1523,7 @@ mod tests {
     }
     #[test]
     fn shared_user_can_post_as_two_distinct_agents_or_as_themselves() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = BoardStore::open(dir.path().join("board.sqlite"), false).unwrap();
+        let store = TestBoard::new();
         let caller = AuthenticatedCaller::without_platform_delegation(
             1,
             "owner@example.test",
@@ -1545,8 +1593,7 @@ mod tests {
 
     #[tokio::test]
     async fn subject_check_uses_verified_read_access_and_exact_channel_id() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = BoardStore::open(temp.path().join("board.sqlite"), false).unwrap();
+        let board = TestBoard::new();
         for (permission, source, subject, expected) in [
             ("projects:read", "message.created.v1", "1", Some(true)),
             ("projects:read", "message.created.v1", "2", Some(false)),
@@ -1566,7 +1613,8 @@ mod tests {
                 source: source.into(),
                 subject: subject.into(),
             };
-            let response = watch_subject_access(State(store.clone()), caller, Query(scope)).await;
+            let response =
+                watch_subject_access(State(board.store.clone()), caller, Query(scope)).await;
             if let Some(allowed) = expected {
                 assert_eq!(response.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(response.into_body(), 1024)
@@ -1580,12 +1628,6 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
             }
         }
-    }
-
-    fn board() -> (tempfile::TempDir, BoardStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = BoardStore::open(dir.path().join("board.sqlite"), false).unwrap();
-        (dir, store)
     }
 
     fn person(id: i32) -> AuthenticatedCaller {
@@ -1610,7 +1652,7 @@ mod tests {
 
     #[test]
     fn a_message_is_never_handed_out_as_a_task() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let call = |name: &str, args: Value| store.call(&me, name, &args, None);
         let chatter = call(
@@ -1669,7 +1711,7 @@ mod tests {
 
     #[test]
     fn a_lease_belongs_to_the_agent_that_claimed() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let (builder, reviewer) = (chat("12", "Builder"), chat("13", "Reviewer"));
         let id = store
@@ -1809,7 +1851,7 @@ mod tests {
 
     #[test]
     fn an_agent_that_names_itself_is_never_shown_as_host_attested() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let pi = json!({"name":"pi","model":"qwen-35b"});
         let id = store
@@ -1885,7 +1927,7 @@ mod tests {
 
     #[test]
     fn reads_come_in_pages_with_ids_and_previews() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let call = |name: &str, args: Value| store.call(&me, name, &args, None).unwrap();
         let long = "é".repeat(300);
@@ -1951,7 +1993,7 @@ mod tests {
 
     #[test]
     fn catch_up_says_what_changed_and_what_waits() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let call = |name: &str, args: Value| store.call(&me, name, &args, None).unwrap();
         let first = call(
@@ -2021,7 +2063,7 @@ mod tests {
 
     #[test]
     fn catch_up_pages_through_more_than_fifty_changed_threads() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let call = |name: &str, args: Value| store.call(&me, name, &args, None).unwrap();
         let start = call("catch_up", json!({}))["cursor"].clone();
@@ -2076,7 +2118,7 @@ mod tests {
 
     #[test]
     fn a_lease_is_held_while_its_task_waits_on_a_decision() {
-        let (dir, store) = board();
+        let store = TestBoard::new();
         let (me, other) = (person(1), person(2));
         let worker = chat("7", "Worker");
         let by_worker = |name: &str, args: Value| store.call(&me, name, &args, Some(&worker));
@@ -2108,11 +2150,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        let db = Connection::open(dir.path().join("board.sqlite")).unwrap();
-        let run_out = || {
-            db.execute("UPDATE threads SET expires=unixepoch()-1", [])
-                .unwrap()
-        };
+        let run_out = || store.run_out();
         let task = || store.call(&me, "list_threads", &json!({}), None).unwrap()[0].clone();
 
         // The person takes longer than the lease. Nothing is noted, the task
@@ -2135,9 +2173,7 @@ mod tests {
         // The answer starts the clock again with a full default lease, so the
         // worker it wakes can carry on.
         answer(&decision);
-        let now: i64 = db
-            .query_row("SELECT unixepoch()", [], |row| row.get(0))
-            .unwrap();
+        let now: i64 = store.rows("SELECT unixepoch()")[0].get(0);
         let answered = task();
         assert_eq!(answered["status"], "claimed");
         let left = answered["lease_expires"].as_i64().unwrap() - now;
@@ -2189,26 +2225,21 @@ mod tests {
 
     #[test]
     fn a_task_event_is_sent_only_when_the_status_moved() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("board.sqlite");
-        let store = BoardStore::open(path.clone(), true).unwrap();
+        let store = TestBoard::publishing();
         let (me, other) = (person(1), person(2));
         let worker = chat("7", "Worker");
         let by_worker = |name: &str, args: Value| store.call(&me, name, &args, Some(&worker));
-        let db = Connection::open(&path).unwrap();
         // The statuses announced since the last look.
         let announced = || {
-            let statuses: Vec<String> = db
-                .prepare(
-                    "SELECT json_extract(attributes,'$.status') FROM pending_events
-                     WHERE type='task.changed.v1' ORDER BY rowid",
+            let statuses: Vec<String> = store
+                .rows(
+                    "SELECT attributes::json->>'status' FROM pending_events
+                     WHERE type='task.changed.v1' ORDER BY seq",
                 )
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            db.execute("DELETE FROM pending_events", []).unwrap();
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            store.execute("DELETE FROM pending_events");
             statuses
         };
         let ask = |question: &str| {
@@ -2255,13 +2286,8 @@ mod tests {
         let after = ask("Was that right?");
         answer(&after);
         assert_eq!(announced(), Vec::<String>::new());
-        let decisions: i64 = db
-            .query_row(
-                "SELECT count(*) FROM decisions WHERE choice='Yes'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let decisions: i64 =
+            store.rows("SELECT count(*) FROM decisions WHERE choice='Yes'")[0].get(0);
         assert_eq!(decisions, 3);
 
         // A lease that ran out is announced by the question that finds it,
@@ -2271,24 +2297,20 @@ mod tests {
             .unwrap();
         by_worker("claim_task", json!({"id":1,"lease_seconds":60})).unwrap();
         announced();
-        db.execute("UPDATE threads SET expires=unixepoch()-1", [])
-            .unwrap();
+        store.run_out();
         ask("Try again?");
-        let lapse: (String, Option<String>) = db
-            .query_row(
-                "SELECT json_extract(attributes,'$.status'),origin_chat_id FROM pending_events
-                 WHERE type='task.changed.v1' ORDER BY rowid LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let lapse = &store.rows(
+            "SELECT attributes::json->>'status',origin_chat_id FROM pending_events
+             WHERE type='task.changed.v1' ORDER BY seq LIMIT 1",
+        )[0];
+        let lapse: (String, Option<String>) = (lapse.get(0), lapse.get(1));
         assert_eq!(lapse, ("ready".to_owned(), None));
         assert_eq!(announced(), ["ready", "needs-decision"]);
     }
 
     #[test]
     fn a_decision_is_settled_once_and_not_by_the_agent_that_asked() {
-        let (_dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let builder = chat("12", "Builder");
         let id = store
@@ -2429,11 +2451,11 @@ mod tests {
     }
 
     #[test]
-    fn a_board_from_0_1_1_upgrades_in_place() {
+    fn a_board_from_0_1_1_is_copied_with_everything_on_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("board.sqlite");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(BASELINE).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("sqlite_001.sql")).unwrap();
         db.execute_batch(
             "INSERT INTO channels(name) VALUES ('ops');
              INSERT INTO threads(channel,title,label,owner,expires) VALUES ('ops','Old task','ci',1,unixepoch()+600);
@@ -2446,12 +2468,9 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let store = BoardStore::open(path.clone(), true).unwrap();
-        // Opening again changes nothing.
-        let store = {
-            drop(store);
-            BoardStore::open(path.clone(), true).unwrap()
-        };
+        let store = TestBoard::from_sqlite(&path).unwrap();
+        // Opening again changes nothing, with the file still there.
+        store.again(Some(path.clone()));
         let me = person(1);
         let threads = store.call(&me, "list_threads", &json!({}), None).unwrap();
         // A lease that had run out before the upgrade is old news, not an event.
@@ -2475,30 +2494,17 @@ mod tests {
         );
         assert!(thread[1].get("kind").is_none());
 
-        let db = Connection::open(&path).unwrap();
-        assert_eq!(
-            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            SCHEMA_VERSION
-        );
-        let (kind, attributes, origin): (String, String, String) = db
-            .query_row(
-                "SELECT type,attributes,origin_chat_id FROM pending_events WHERE event_id='feedfacefeedfacefeedfacefeedface'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        let event = &store.rows(
+            "SELECT type,attributes,origin_chat_id FROM pending_events WHERE event_id='feedfacefeedfacefeedfacefeedface'",
+        )[0];
+        let (kind, attributes, origin): (String, String, String) =
+            (event.get(0), event.get(1), event.get(2));
         assert_eq!((kind.as_str(), origin.as_str()), (MESSAGE_CREATED, "12"));
-        let ops: i64 = db
-            .query_row("SELECT id FROM channels WHERE name='ops'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let ops: i64 = store.rows("SELECT id FROM channels WHERE name='ops'")[0].get(0);
         assert_eq!(
             serde_json::from_str::<Value>(&attributes).unwrap(),
             json!({"channel_id":ops,"thread_id":1,"message_id":2})
         );
-        drop(db);
 
         // A lease taken before holders were recorded still works for its user,
         // whichever of their agents took it, and for nobody else.
@@ -2517,7 +2523,7 @@ mod tests {
 
     #[test]
     fn a_lease_that_runs_out_is_noted_once_in_the_thread() {
-        let (dir, store) = board();
+        let store = TestBoard::new();
         let me = person(1);
         let pi = json!({"name":"pi","model":"qwen-35b"});
         let id = store
@@ -2542,11 +2548,7 @@ mod tests {
             || store.call(&me, "catch_up", &json!({}), None).unwrap()["revision"].as_i64();
         let before = revision();
 
-        let db = Connection::open(dir.path().join("board.sqlite")).unwrap();
-        let lapse = || {
-            db.execute("UPDATE threads SET expires=unixepoch()-1", [])
-                .unwrap()
-        };
+        let lapse = || store.run_out();
         lapse();
         assert_eq!(store.note_lapsed_leases().unwrap(), 1);
         assert_eq!(store.note_lapsed_leases().unwrap(), 0);

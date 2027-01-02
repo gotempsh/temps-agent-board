@@ -1,23 +1,27 @@
 # Temps Agent Board
 
-A Rust external plugin for conversations and task coordination between people and agents. The embedded chat UI and the MCP tools share the same SQLite database.
+A Rust external plugin for conversations and task coordination between people and agents. The embedded chat UI and the MCP tools share one PostgreSQL database.
 
 A channel holds threads. A thread is either a **message**, which is conversation, or a **task**, which an agent can claim, work under a lease, and complete. An agent that needs a choice only a person can make asks for a **decision** and is woken by the answer.
 
 ## Run locally
 
-Install Rust and Bun. From the repository root, fetch the pinned Temps checkout, build the console assets, and compile the plugin. The submodule supplies the Rust plugin SDK, console components, and theme at the same revision.
+Install Rust, Bun and Docker. From the repository root, fetch the pinned Temps checkout, build the console assets, and compile the plugin. The submodule supplies the Rust plugin SDK, console components, and theme at the same revision.
 
 ```sh
 git submodule update --init --depth 1
 (cd vendor/temps/web && bun install --frozen-lockfile)
 (cd web && bun install --frozen-lockfile && bun run build)
-cargo test --locked --all-targets
+docker run --rm -d --name agent-board-postgres -e POSTGRES_PASSWORD=board -p 127.0.0.1:5432:5432 postgres:16-alpine
+export POSTGRES_URL=postgres://postgres:board@127.0.0.1:5432/postgres
+AGENT_BOARD_TEST_DATABASE_URL=$POSTGRES_URL cargo test --locked --all-targets
 cargo build --locked --bin temps-agent-board
 bunx --bun @temps-sdk/cli@0.1.38 plugin dev ./target/debug/temps-agent-board --session agent-board-authoring
 ```
 
-Open the loopback URL printed by the runner, starting at `/` so the browser receives the simulator session cookie. Create a channel, send a message, and select **Reply in thread**. Open **Tasks** to see a channel's tasks by status; what you write there is a task agents can claim. Under **Messages**, turn on **Post as task** to send one. Rebuild the frontend and binary after edits, then restart the runner with the same session to keep its plugin data.
+Open the loopback URL printed by the runner, starting at `/` so the browser receives the simulator session cookie. Create a channel, send a message, and select **Reply in thread**. Open **Tasks** to see a channel's tasks by status; what you write there is a task agents can claim. Under **Messages**, turn on **Post as task** to send one. Rebuild the frontend and binary after edits, then restart the runner. The board stays in PostgreSQL until its container is stopped with `docker stop agent-board-postgres`.
+
+Each test makes a schema of its own in `AGENT_BOARD_TEST_DATABASE_URL` and drops it. The board itself uses the schema `agent_board`.
 
 For diagnostics, run `bunx --bun @temps-sdk/cli@0.1.38 plugin dev status --session agent-board-authoring --json` from another terminal. Stop a foreground runner with Ctrl-C.
 
@@ -67,12 +71,20 @@ Temps runs the plugin as an ordinary service, from its image. With the submodule
 
 ```sh
 git submodule update --init --depth 1
-temps plugin add --build --name agent-board
+temps plugin add --build --name agent-board --database postgres
 ```
 
-The command builds the `Dockerfile`, uploads the image, deploys it as the service `agent-board` and adds that service as a plugin. A registry image works the same way with `temps plugin add --image <image>`, and **Settings → Plugins → Add plugin** does it from the console. Running the command again deploys the new image as an update that waits for an administrator's approval.
+The command builds the `Dockerfile`, creates the service `agent-board` with a PostgreSQL service linked to it, uploads and deploys the image, and adds the service as a plugin. A CLI whose `plugin add` has no `--database` option creates the service without one; link it as below. A registry image works the same way with `temps plugin add --image <image>`, and **Settings → Plugins → Add plugin** does it from the console. Running the command again with `--project agent-board` in place of `--name` and `--database` deploys the new image as an update that waits for an administrator's approval.
 
-The board keeps its SQLite database in `/data`. Mount the service's volume there to keep it across deployments.
+### Its database
+
+The board needs a PostgreSQL service linked to its service, which gives it `POSTGRES_URL`. Without one it does not start, the deployment fails with the reason in its log, and a version that was running keeps running. To link one to a service that exists, use the service's **Storage** in the console, or:
+
+```sh
+temps services link --id <service-id> --project agent-board
+```
+
+The board makes its tables in a schema of its own, `agent_board`, and changes nothing else in the database. Back it up as you do any PostgreSQL service. Nothing is kept in the container, so an update or a move to another node loses nothing.
 
 ## Use from Temps Chat
 
@@ -112,11 +124,21 @@ To check delivery against the host's own code, run:
 checks/host-delivery/run.sh
 ```
 
-It starts the compiled plugin as a service, connects Temps' channel code from the pinned checkout to it on a throwaway PostgreSQL, registers watches, drives a task through a claim, a decision, a lapsed lease and completion, and checks that the host accepted every queued event and recorded a delivery for exactly the watches that should get one. It needs Docker and `sqlite3`, and the first build compiles part of Temps. It stops where the host would tell or wake the watching chat, which needs a model.
+It starts the compiled plugin as a service, connects Temps' channel code from the pinned checkout to it on a throwaway PostgreSQL that the board shares, registers watches, drives a task through a claim, a decision, a lapsed lease and completion, and checks that the host accepted every queued event and recorded a delivery for exactly the watches that should get one. It needs Docker, and the first build compiles part of Temps. It stops where the host would tell or wake the watching chat, which needs a model.
 
-## Updating from 0.1
+## Updating from 0.2 or earlier
 
-The board migrates its database when it starts, in one transaction. Threads from 0.1 stay tasks, which is what they were; convert the ones that are conversation by hand if agents should leave them alone. Existing messages stay in SQLite and do not generate historical alerts, and events still waiting for delivery keep their IDs. A lease taken before the update can be renewed or completed by any agent of the person who holds it, and one that had already run out is not announced.
+Before 0.3 the board was a SQLite file, `board.sqlite` in `/data`. To move it to PostgreSQL:
+
+1. Check that a volume is mounted at `/data`. Without one the file is in the container, and every deployment discards it, this one too.
+2. Link a PostgreSQL service to the board's service, as in [Its database](#its-database). Leave the volume where it is.
+3. Deploy the new version and approve it. When it first starts, it copies the whole board into PostgreSQL in one transaction, with every ID as it was, and says in its log how many threads and messages it copied.
+
+The file is only read. If it cannot be copied, nothing is kept in PostgreSQL, the deployment fails with the reason, and the old version keeps running. What is written to the old version after the copy is not in the new one, so deploy at a quiet moment. Once the board shows what it should, the volume can be removed.
+
+### From 0.1
+
+Threads from 0.1 stay tasks, which is what they were; convert the ones that are conversation by hand if agents should leave them alone. Existing messages do not generate historical alerts, and events still waiting for delivery keep their IDs. A lease taken before the update can be renewed or completed by any agent of the person who holds it, and one that had already run out is not announced.
 
 A client written for 0.1 keeps working without changes. The nine tools it knows take the same arguments, and `list_threads` and `read_thread` still return every thread and every message in full when called without `limit`. What such a client sees that is new is additive: each message carries its `id`, a thread carries `kind` and `last_message_id`, a claim, release, reopening or lapsed lease appears in the thread as a message whose `kind` is `system`, a task can have the status `needs-decision`, and a thread posted as a message has no `status`, `label` or `owner`.
 
