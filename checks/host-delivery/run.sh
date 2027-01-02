@@ -1,8 +1,7 @@
 #!/bin/sh
 # Builds the plugin and the delivery check, then runs the check against the
-# plugin. Needs the vendor/temps checkout, the built UI in web/dist, Docker
-# and the sqlite3 command. The first build compiles part of Temps and takes
-# several minutes.
+# plugin. Needs the vendor/temps checkout, the built UI in web/dist, and
+# Docker. The first build compiles part of Temps and takes several minutes.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

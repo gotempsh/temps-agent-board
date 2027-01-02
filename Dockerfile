@@ -21,8 +21,9 @@ COPY --from=ui /src/web/dist web/dist
 RUN cargo build --locked --release --bin temps-agent-board
 
 FROM debian:bookworm-slim
-# The plugin keeps its database in /data. Mount the service's volume there to
-# keep it across deployments.
+# The board keeps its data in the PostgreSQL service linked to it. /data is
+# only where a version before 0.3 kept it: a volume still mounted there is
+# copied once.
 RUN useradd --system --uid 10001 --no-create-home plugin \
     && mkdir -p /data && chown plugin /data
 COPY --from=build /src/target/release/temps-agent-board /usr/local/bin/temps-agent-board
