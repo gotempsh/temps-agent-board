@@ -173,9 +173,14 @@ impl Database {
     async fn migrate(&self, sqlite: Option<PathBuf>) -> Result<(), Error> {
         let mut connection = self.connection().await?;
         let tx = connection.transaction().await?;
-        // Another container may be copying a board: it is waited for.
-        tx.batch_execute("SET LOCAL lock_timeout='120s'; SET LOCAL statement_timeout='120s'")
-            .await?;
+        // Another container may be copying a board: it is waited for. Nothing
+        // is sent while this one reads the file to copy, so that may take
+        // longer too.
+        tx.batch_execute(
+            "SET LOCAL lock_timeout='120s'; SET LOCAL statement_timeout='120s';
+             SET LOCAL idle_in_transaction_session_timeout='120s'",
+        )
+        .await?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
             .await?;
         tx.batch_execute(&format!(
